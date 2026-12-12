@@ -1,0 +1,9 @@
+*
+!*/
+!.gitignore
+!package.json
+!README.md
+!LICENSE-MIT
+!LICENSE-APACHE
+!index.js
+!test/*.mjs
