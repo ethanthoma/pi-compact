@@ -1,4 +1,50 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+const BI_META = JSON.parse(readFileSync(new URL("./bi_encoder.json", import.meta.url), "utf8"));
+const BI_Q = new Int8Array(Buffer.from(BI_META.q_b64, "base64"));
+
+/**
+ * Fast INT8 char-trigram + word-hash semantic bi-encoder (512 -> 24, L2-normalized).
+ * @param {string} text
+ * @returns {Float32Array}
+ */
+export function encode_semantic(text) {
+	const d_in = BI_META.d_in;
+	const d_emb = BI_META.d_emb;
+	const out = new Float32Array(d_emb);
+	const s = text.toLowerCase();
+	for (const m of s.matchAll(/[a-z0-9_]{3,}/g)) {
+		const w = m[0];
+		let h = 2166136261;
+		for (let i = 0; i < w.length; i++) h = Math.imul(h ^ w.charCodeAt(i), 16777619) >>> 0;
+		const b0 = h % d_in;
+		for (let r = 0; r < d_emb; r++) out[r] += BI_Q[r * d_in + b0];
+		for (let i = 0; i + 3 <= Math.min(w.length, 12); i++) {
+			let hg = 2166136261;
+			for (let k = 0; k < 3; k++) hg = Math.imul(hg ^ w.charCodeAt(i + k), 16777619) >>> 0;
+			const bg = hg % d_in;
+			for (let r = 0; r < d_emb; r++) out[r] += 0.5 * BI_Q[r * d_in + bg];
+		}
+	}
+	let norm = 0;
+	for (let r = 0; r < d_emb; r++) norm += out[r] * out[r];
+	norm = Math.sqrt(norm) || 1;
+	for (let r = 0; r < d_emb; r++) out[r] /= norm;
+	return out;
+}
+
+/**
+ * Cosine similarity between two L2-normalized 24-dim semantic vectors.
+ * @param {Float32Array} a
+ * @param {Float32Array} b
+ * @returns {number}
+ */
+function dot24(a, b) {
+	let s = 0;
+	for (let i = 0; i < a.length; i++) s += a[i] * b[i];
+	return s;
+}
 
 const SUMMARY_CHARS_MAX = 20_000;
 const PRIOR_SUMMARY_CHARS_MAX = 6_000;
@@ -250,7 +296,9 @@ export function build_digest(entries, stop_before_id) {
 		}
 	}
 
-	const goal_tokens = tokenize(goals.slice(-4).join(" "));
+	const goal_text = goals.slice(-4).join(" ");
+	const goal_tokens = tokenize(goal_text);
+	const goal_emb = goal_text ? encode_semantic(goal_text) : null;
 	const file_tokens = tokenize([...modified_files].join(" "));
 	const total = Math.max(1, entry_count);
 
@@ -277,7 +325,8 @@ export function build_digest(entries, stop_before_id) {
 			chunk.text.includes("\n- ") || chunk.text.includes("**") ? 1 : 0,
 			Math.log1p(chunk.text.length) / 6,
 		]);
-		return { ...chunk, score };
+		const sem = goal_emb ? Math.max(0, dot24(goal_emb, encode_semantic(chunk.text))) : 0;
+		return { ...chunk, score: score + sem * 0.65 };
 	});
 
 	// Greedily pack highest-signal unique chunks up to budget, then restore chronological order.

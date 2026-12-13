@@ -3,14 +3,31 @@
 	"version": "0.1.0",
 	"license": "(MIT OR Apache-2.0)",
 	"type": "module",
-	"files": ["index.js", "LICENSE-MIT", "LICENSE-APACHE"],
-	"engines": { "node": ">=20.11" },
-	"publishConfig": { "access": "public" },
+	"files": [
+		"index.js",
+		"LICENSE-MIT",
+		"LICENSE-APACHE",
+		"bi_encoder.json"
+	],
+	"engines": {
+		"node": ">=20.11"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
 	"scripts": {
 		"check": "node --check index.js && node --check test/compact.test.mjs",
 		"test": "node --test test/compact.test.mjs"
 	},
 	"description": "Instant, zero-stall async background compaction for the Pi coding agent.",
-	"keywords": ["pi-package", "pi-extension", "compaction"],
-	"pi": { "extensions": ["./index.js"] }
+	"keywords": [
+		"pi-package",
+		"pi-extension",
+		"compaction"
+	],
+	"pi": {
+		"extensions": [
+			"./index.js"
+		]
+	}
 }

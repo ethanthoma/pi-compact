@@ -8,3 +8,4 @@
 !index.js
 !test/*.mjs
 !.github/workflows/*.yml
+!bi_encoder.json
