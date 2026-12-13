@@ -4,15 +4,39 @@ const SUMMARY_CHARS_MAX = 12_000;
 const OLD_BASH_TRIM_CHARS = 4_000;
 const RECENT_KEEP_MESSAGES = 8;
 
+const DECISION_RE =
+	/\b(error|fail(ed|ure)?|panic(ked)?|root cause|fixed|revert(ed)?|because|constraint|blocked|regression|decision|workaround)\b/i;
+
 /**
+ * @typedef {{
+ *   index: number,
+ *   kind: "goal" | "decision" | "action",
+ *   text: string,
+ *   score: number,
+ * }} ScoredChunk
+ *
  * @typedef {{
  *   goals: string[],
  *   modified_files: string[],
- *   recent_actions: string[],
+ *   highlights: ScoredChunk[],
  *   last_assistant: string,
  *   entry_count: number,
  * }} RollingDigest
  */
+
+/**
+ * Fast ASCII word tokenizer for lexical overlap scoring.
+ * @param {string} text
+ * @returns {Set<string>}
+ */
+function tokenize(text) {
+	/** @type {Set<string>} */
+	const tokens = new Set();
+	for (const match of text.toLowerCase().matchAll(/[a-z0-9_]{3,}/g)) {
+		tokens.add(match[0]);
+	}
+	return tokens;
+}
 
 /**
  * Tier 1 deterministic pre-pruning for `context` hook.
@@ -30,7 +54,6 @@ export function prune_messages(messages) {
 		return { changed: false, messages, chars_saved: 0 };
 	}
 
-	// Map toolCallId -> { name, path } from assistant toolCalls.
 	/** @type {Map<string, { name: string, path: string | null }>} */
 	const call_meta = new Map();
 	/** @type {Map<string, number>} */
@@ -66,7 +89,6 @@ export function prune_messages(messages) {
 		);
 		if (!text_block) return msg;
 
-		// 1. Deduplicate superseded `read` of the same file.
 		if (
 			meta?.name === "read" &&
 			meta.path &&
@@ -80,7 +102,6 @@ export function prune_messages(messages) {
 			return { ...msg, content: [{ type: "text", text: stub }] };
 		}
 
-		// 2. Collapse old verbose `bash` output to head + tail.
 		if (meta?.name === "bash" && text_block.text.length > OLD_BASH_TRIM_CHARS) {
 			const head = text_block.text.slice(0, 600);
 			const tail = text_block.text.slice(-1200);
@@ -98,8 +119,9 @@ export function prune_messages(messages) {
 }
 
 /**
- * Extract a bounded, structured rolling digest from Pi session branch entries.
- * Runs locally in milliseconds so automatic compaction never stalls for 2 minutes.
+ * Tier 2 fast extractive chunk-importance scorer + structured digest builder.
+ * Scores each chunk by goal lexical overlap, active-file affinity, decision/error signal,
+ * and recency, then selects the top-K highest-signal chunks in chronological order.
  *
  * @param {any[]} entries
  * @param {string | undefined} [stop_before_id]
@@ -111,17 +133,18 @@ export function build_digest(entries, stop_before_id) {
 	const goals = [];
 	/** @type {Set<string>} */
 	const modified_files = new Set();
-	/** @type {string[]} */
-	const recent_actions = [];
+	/** @type {Array<{ index: number, kind: "goal" | "decision" | "action", text: string }>} */
+	const raw_chunks = [];
 	let last_assistant = "";
 	let entry_count = 0;
 
 	for (const entry of entries) {
 		if (stop_before_id && entry?.id === stop_before_id) break;
-		entry_count += 1;
+		const idx = entry_count++;
 
 		if (entry?.type === "compaction" && typeof entry.summary === "string") {
-			goals.push(`[prior summary] ${entry.summary.slice(0, 600).replace(/\s+/g, " ").trim()}`);
+			const text = `[prior summary] ${entry.summary.slice(0, 600).replace(/\s+/g, " ").trim()}`;
+			goals.push(text);
 			continue;
 		}
 		const msg = entry?.message;
@@ -129,30 +152,79 @@ export function build_digest(entries, stop_before_id) {
 
 		if (msg.role === "user") {
 			const text = extract_text(msg.content).replace(/\s+/g, " ").trim();
-			if (text) goals.push(text.slice(0, 240));
+			if (text) {
+				const clipped = text.slice(0, 240);
+				goals.push(clipped);
+				raw_chunks.push({ index: idx, kind: "goal", text: clipped });
+			}
 		} else if (msg.role === "assistant" && Array.isArray(msg.content)) {
 			const text = extract_text(msg.content).replace(/\s+/g, " ").trim();
-			if (text) last_assistant = text.slice(0, 800);
+			if (text) {
+				last_assistant = text.slice(0, 800);
+				if (DECISION_RE.test(text)) {
+					raw_chunks.push({ index: idx, kind: "decision", text: text.slice(0, 260) });
+				}
+			}
 			for (const block of msg.content) {
 				if (block?.type !== "toolCall") continue;
 				const name = String(block.name ?? "");
 				const args = block.arguments ?? {};
 				if ((name === "edit" || name === "write") && typeof args.path === "string") {
 					modified_files.add(args.path);
-					recent_actions.push(`${name} ${args.path}`);
+					raw_chunks.push({ index: idx, kind: "action", text: `${name} ${args.path}` });
 				} else if (name === "bash" && typeof args.command === "string") {
-					recent_actions.push(`bash: ${args.command.replace(/\s+/g, " ").slice(0, 100)}`);
+					raw_chunks.push({
+						index: idx,
+						kind: "action",
+						text: `bash: ${args.command.replace(/\s+/g, " ").slice(0, 100)}`,
+					});
 				} else if (name === "monitor" && args.operation === "run" && typeof args.command === "string") {
-					recent_actions.push(`monitor: ${args.command.replace(/\s+/g, " ").slice(0, 100)}`);
+					raw_chunks.push({
+						index: idx,
+						kind: "action",
+						text: `monitor: ${args.command.replace(/\s+/g, " ").slice(0, 100)}`,
+					});
 				}
 			}
 		}
 	}
 
+	const goal_tokens = tokenize(goals.slice(-4).join(" "));
+	const file_tokens = tokenize([...modified_files].join(" "));
+	const total = Math.max(1, entry_count);
+
+	/** @type {ScoredChunk[]} */
+	const scored = raw_chunks.map((chunk) => {
+		const toks = tokenize(chunk.text);
+		let goal_overlap = 0;
+		let file_overlap = 0;
+		for (const t of toks) {
+			if (goal_tokens.has(t)) goal_overlap += 1;
+			if (file_tokens.has(t)) file_overlap += 1;
+		}
+		const recency = chunk.index / total;
+		const kind_weight =
+			chunk.kind === "goal" ? 2.5 : chunk.kind === "decision" ? 2.0 : 0.8;
+		const decision_boost = DECISION_RE.test(chunk.text) ? 1.5 : 0;
+		const score =
+			kind_weight +
+			decision_boost +
+			Math.min(3.0, goal_overlap * 0.6) +
+			Math.min(2.0, file_overlap * 0.5) +
+			recency * 1.5;
+		return { ...chunk, score };
+	});
+
+	// Select top 24 highest-signal chunks, then restore chronological order.
+	const highlights = scored
+		.sort((a, b) => b.score - a.score)
+		.slice(0, 24)
+		.sort((a, b) => a.index - b.index);
+
 	return {
-		goals: goals.slice(-12),
+		goals: goals.slice(-10),
 		modified_files: [...modified_files].slice(-40),
-		recent_actions: recent_actions.slice(-20),
+		highlights,
 		last_assistant,
 		entry_count,
 	};
@@ -190,10 +262,10 @@ export function format_digest(digest) {
 			...digest.modified_files.map((f) => `- \`${f}\``),
 		);
 	}
-	if (digest.recent_actions.length > 0) {
+	if (digest.highlights.length > 0) {
 		sections.push(
-			"### Recent Actions",
-			...digest.recent_actions.map((a) => `- ${a}`),
+			"### High-Signal Decisions & Actions",
+			...digest.highlights.map((h) => `- [${h.kind}] ${h.text}`),
 		);
 	}
 	if (digest.last_assistant) {
@@ -219,7 +291,6 @@ export default function register(pi) {
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
-		// Pre-compute rolling digest asynchronously after each turn with zero blocking.
 		setImmediate(() => {
 			try {
 				cached_digest = build_digest(ctx.sessionManager.getBranch());
@@ -230,7 +301,6 @@ export default function register(pi) {
 	});
 
 	pi.on("session_before_compact", async (event) => {
-		// Let explicit manual `/compact <instructions>` use Pi's full LLM compaction.
 		if (event.reason === "manual" && event.customInstructions) return;
 		const digest =
 			build_digest(event.branchEntries, event.preparation.firstKeptEntryId) ??
