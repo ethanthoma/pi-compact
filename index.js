@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 
 const SUMMARY_CHARS_MAX = 12_000;
+const PRIOR_SUMMARY_CHARS_MAX = 4_500;
 const OLD_BASH_TRIM_CHARS = 4_000;
 const RECENT_KEEP_MESSAGES = 8;
 
 const DECISION_RE =
-	/\b(error|fail(ed|ure)?|panic(ked)?|root cause|fixed|revert(ed)?|because|constraint|blocked|regression|decision|workaround)\b/i;
+	/\b(error|fail(ed|ure)?|panic(ked)?|root cause|fixed|revert(ed)?|because|constraint|blocked|regression|decision|workaround|verified|passed|commit)\b/i;
 
 /**
  * @typedef {{
  *   index: number,
- *   kind: "goal" | "decision" | "action",
+ *   kind: "goal" | "decision" | "error" | "action",
  *   text: string,
  *   score: number,
  * }} ScoredChunk
  *
  * @typedef {{
+ *   prior_summary: string,
  *   goals: string[],
  *   modified_files: string[],
  *   highlights: ScoredChunk[],
@@ -32,7 +34,7 @@ const DECISION_RE =
 function tokenize(text) {
 	/** @type {Set<string>} */
 	const tokens = new Set();
-	for (const match of text.toLowerCase().matchAll(/[a-z0-9_]{3,}/g)) {
+	for (const match of text.toLowerCase().matchAll(/[a-z0-9_./-]{4,}/g)) {
 		tokens.add(match[0]);
 	}
 	return tokens;
@@ -120,8 +122,10 @@ export function prune_messages(messages) {
 
 /**
  * Tier 2 fast extractive chunk-importance scorer + structured digest builder.
- * Scores each chunk by goal lexical overlap, active-file affinity, decision/error signal,
- * and recency, then selects the top-K highest-signal chunks in chronological order.
+ * Carries forward prior compaction summaries, extracts modified files (including
+ * apply_patch), scores all candidate chunks by goal overlap, active-file affinity,
+ * structure/decision signal, and recency, and packs the highest-signal chunks
+ * into the 12 KiB budget in chronological order.
  *
  * @param {any[]} entries
  * @param {string | undefined} [stop_before_id]
@@ -129,11 +133,12 @@ export function prune_messages(messages) {
  */
 export function build_digest(entries, stop_before_id) {
 	assert.ok(Array.isArray(entries), "entries must be an array");
+	let prior_summary = "";
 	/** @type {string[]} */
 	const goals = [];
 	/** @type {Set<string>} */
 	const modified_files = new Set();
-	/** @type {Array<{ index: number, kind: "goal" | "decision" | "action", text: string }>} */
+	/** @type {Array<{ index: number, kind: "goal" | "decision" | "error" | "action", text: string }>} */
 	const raw_chunks = [];
 	let last_assistant = "";
 	let entry_count = 0;
@@ -143,8 +148,7 @@ export function build_digest(entries, stop_before_id) {
 		const idx = entry_count++;
 
 		if (entry?.type === "compaction" && typeof entry.summary === "string") {
-			const text = `[prior summary] ${entry.summary.slice(0, 600).replace(/\s+/g, " ").trim()}`;
-			goals.push(text);
+			prior_summary = entry.summary.trim().slice(0, PRIOR_SUMMARY_CHARS_MAX);
 			continue;
 		}
 		const msg = entry?.message;
@@ -153,17 +157,15 @@ export function build_digest(entries, stop_before_id) {
 		if (msg.role === "user") {
 			const text = extract_text(msg.content).replace(/\s+/g, " ").trim();
 			if (text) {
-				const clipped = text.slice(0, 240);
+				const clipped = text.slice(0, 320);
 				goals.push(clipped);
 				raw_chunks.push({ index: idx, kind: "goal", text: clipped });
 			}
 		} else if (msg.role === "assistant" && Array.isArray(msg.content)) {
-			const text = extract_text(msg.content).replace(/\s+/g, " ").trim();
+			const text = extract_text(msg.content).replace(/\n{3,}/g, "\n\n").trim();
 			if (text) {
-				last_assistant = text.slice(0, 800);
-				if (DECISION_RE.test(text)) {
-					raw_chunks.push({ index: idx, kind: "decision", text: text.slice(0, 260) });
-				}
+				last_assistant = text.slice(0, 1200);
+				raw_chunks.push({ index: idx, kind: "decision", text: text.slice(0, 500) });
 			}
 			for (const block of msg.content) {
 				if (block?.type !== "toolCall") continue;
@@ -172,19 +174,32 @@ export function build_digest(entries, stop_before_id) {
 				if ((name === "edit" || name === "write") && typeof args.path === "string") {
 					modified_files.add(args.path);
 					raw_chunks.push({ index: idx, kind: "action", text: `${name} ${args.path}` });
+				} else if ((name === "edit" || name === "apply_patch") && typeof args.patch === "string") {
+					for (const m of args.patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$/gm)) {
+						modified_files.add(m[1].trim());
+					}
 				} else if (name === "bash" && typeof args.command === "string") {
 					raw_chunks.push({
 						index: idx,
 						kind: "action",
-						text: `bash: ${args.command.replace(/\s+/g, " ").slice(0, 100)}`,
+						text: `bash: ${args.command.replace(/\s+/g, " ").slice(0, 120)}`,
 					});
 				} else if (name === "monitor" && args.operation === "run" && typeof args.command === "string") {
 					raw_chunks.push({
 						index: idx,
 						kind: "action",
-						text: `monitor: ${args.command.replace(/\s+/g, " ").slice(0, 100)}`,
+						text: `monitor: ${args.command.replace(/\s+/g, " ").slice(0, 120)}`,
 					});
 				}
+			}
+		} else if (msg.role === "toolResult" && msg.isError) {
+			const err_text = extract_text(msg.content).split("\n")[0]?.trim() ?? "";
+			if (err_text) {
+				raw_chunks.push({
+					index: idx,
+					kind: "error",
+					text: `${msg.toolName ?? "tool"} error: ${err_text.slice(0, 180)}`,
+				});
 			}
 		}
 	}
@@ -204,27 +219,47 @@ export function build_digest(entries, stop_before_id) {
 		}
 		const recency = chunk.index / total;
 		const kind_weight =
-			chunk.kind === "goal" ? 2.5 : chunk.kind === "decision" ? 2.0 : 0.8;
+			chunk.kind === "goal"
+				? 3.0
+				: chunk.kind === "decision"
+					? 2.4
+					: chunk.kind === "error"
+						? 1.4
+						: 0.6;
 		const decision_boost = DECISION_RE.test(chunk.text) ? 1.5 : 0;
+		const structure_boost =
+			chunk.kind === "decision" && (chunk.text.includes("\n- ") || chunk.text.includes("**"))
+				? 1.0
+				: 0;
 		const score =
 			kind_weight +
 			decision_boost +
-			Math.min(3.0, goal_overlap * 0.6) +
-			Math.min(2.0, file_overlap * 0.5) +
-			recency * 1.5;
+			structure_boost +
+			Math.min(3.5, goal_overlap * 0.5) +
+			Math.min(2.5, file_overlap * 0.5) +
+			recency * 2.0;
 		return { ...chunk, score };
 	});
 
-	// Select top 24 highest-signal chunks, then restore chronological order.
-	const highlights = scored
-		.sort((a, b) => b.score - a.score)
-		.slice(0, 24)
-		.sort((a, b) => a.index - b.index);
+	// Greedily pack highest-signal chunks up to budget, then restore chronological order.
+	const budget = Math.max(2_000, SUMMARY_CHARS_MAX - prior_summary.length - last_assistant.length - 1_500);
+	/** @type {ScoredChunk[]} */
+	const picked = [];
+	let used = 0;
+	for (const chunk of scored.sort((a, b) => b.score - a.score)) {
+		const cost = chunk.text.length + 14;
+		if (used + cost > budget) continue;
+		picked.push(chunk);
+		used += cost;
+		if (picked.length >= 40) break;
+	}
+	picked.sort((a, b) => a.index - b.index);
 
 	return {
+		prior_summary,
 		goals: goals.slice(-10),
-		modified_files: [...modified_files].slice(-40),
-		highlights,
+		modified_files: [...modified_files].slice(-50),
+		highlights: picked,
 		last_assistant,
 		entry_count,
 	};
@@ -250,6 +285,9 @@ function extract_text(content) {
  */
 export function format_digest(digest) {
 	const sections = ["## Compacted Context (pi-compact)"];
+	if (digest.prior_summary) {
+		sections.push("### Prior Compaction Summary", digest.prior_summary);
+	}
 	if (digest.goals.length > 0) {
 		sections.push(
 			"### User Goals & Requests",
@@ -264,7 +302,7 @@ export function format_digest(digest) {
 	}
 	if (digest.highlights.length > 0) {
 		sections.push(
-			"### High-Signal Decisions & Actions",
+			"### High-Signal Decisions, Errors & Actions",
 			...digest.highlights.map((h) => `- [${h.kind}] ${h.text}`),
 		);
 	}
