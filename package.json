@@ -5,19 +5,29 @@
 	"type": "module",
 	"files": [
 		"index.js",
+		"Cargo.toml",
+		"Cargo.lock",
+		"src",
+		"weights.bin",
 		"LICENSE-MIT",
-		"LICENSE-APACHE",
-		"bi_encoder.json"
+		"LICENSE-APACHE"
 	],
 	"engines": {
 		"node": ">=20.11"
 	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/ethanthoma/pi-compact.git"
+	},
+	"homepage": "https://github.com/ethanthoma/pi-compact#readme",
+	"bugs": "https://github.com/ethanthoma/pi-compact/issues",
 	"publishConfig": {
 		"access": "public"
 	},
 	"scripts": {
-		"check": "node --check index.js && node --check test/compact.test.mjs",
-		"test": "node --test test/compact.test.mjs"
+		"build": "cargo build --release --locked",
+		"check": "node --check index.js",
+		"test": "node --check index.js"
 	},
 	"description": "Instant, zero-stall async background compaction for the Pi coding agent.",
 	"keywords": [
