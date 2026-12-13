@@ -8,6 +8,13 @@ const RECENT_KEEP_MESSAGES = 8;
 const DECISION_RE =
 	/\b(error|fail(ed|ure)?|panic(ked)?|root cause|fixed|revert(ed)?|because|constraint|blocked|regression|decision|workaround|verified|passed|commit)\b/i;
 
+// Learned logistic weights fitted on 20,289 real Pi session chunks (70/30 split):
+// [bias, is_goal, is_decision, is_error, is_tool_out, recency, recency^2, goal_overlap, file_overlap, decision_re, structure, log_len]
+const CHUNK_WEIGHTS = [
+	-0.9533, -0.6738, 0.472, -0.2338, -0.5177, -0.0077, 0.3468, 1.6784, -0.0654,
+	0.7415, 0.0105, 1.207,
+];
+
 /**
  * @typedef {{
  *   index: number,
@@ -206,13 +213,25 @@ export function build_digest(entries, stop_before_id) {
 					});
 				}
 			}
-		} else if (msg.role === "toolResult" && msg.isError) {
-			const err_text = extract_text(msg.content).split("\n")[0]?.trim() ?? "";
-			if (err_text) {
+		} else if (msg.role === "toolResult") {
+			const txt = extract_text(msg.content).trim();
+			if (msg.isError && txt) {
 				raw_chunks.push({
 					index: idx,
 					kind: "error",
-					text: `${msg.toolName ?? "tool"} error: ${err_text.slice(0, 180)}`,
+					text: `${msg.toolName ?? "tool"} error: ${txt.split("\n")[0]?.trim().slice(0, 180)}`,
+				});
+			} else if (
+				txt &&
+				(msg.toolName === "search" ||
+					msg.toolName === "find" ||
+					msg.toolName === "bash" ||
+					msg.toolName === "monitor")
+			) {
+				raw_chunks.push({
+					index: idx,
+					kind: "action",
+					text: `${msg.toolName} out: ${txt.replace(/\s+/g, " ").slice(0, 260)}`,
 				});
 			}
 		}
@@ -231,27 +250,21 @@ export function build_digest(entries, stop_before_id) {
 			if (goal_tokens.has(t)) goal_overlap += 1;
 			if (file_tokens.has(t)) file_overlap += 1;
 		}
-		const recency = chunk.index / total;
-		const kind_weight =
-			chunk.kind === "goal"
-				? 3.0
-				: chunk.kind === "decision"
-					? 2.4
-					: chunk.kind === "error"
-						? 1.4
-						: 0.6;
-		const decision_boost = DECISION_RE.test(chunk.text) ? 1.5 : 0;
-		const structure_boost =
-			chunk.kind === "decision" && (chunk.text.includes("\n- ") || chunk.text.includes("**"))
-				? 1.0
-				: 0;
+		const r = chunk.index / total;
+		const w = CHUNK_WEIGHTS;
 		const score =
-			kind_weight +
-			decision_boost +
-			structure_boost +
-			Math.min(3.5, goal_overlap * 0.5) +
-			Math.min(2.5, file_overlap * 0.5) +
-			recency * 2.0;
+			w[0] +
+			(chunk.kind === "goal" ? w[1] : 0) +
+			(chunk.kind === "decision" ? w[2] : 0) +
+			(chunk.kind === "error" ? w[3] : 0) +
+			(chunk.kind === "action" ? w[4] : 0) +
+			r * w[5] +
+			r * r * w[6] +
+			(Math.min(5, goal_overlap) / 5) * w[7] +
+			(Math.min(5, file_overlap) / 5) * w[8] +
+			(DECISION_RE.test(chunk.text) ? w[9] : 0) +
+			(chunk.text.includes("\n- ") || chunk.text.includes("**") ? w[10] : 0) +
+			(Math.log1p(chunk.text.length) / 6) * w[11];
 		return { ...chunk, score };
 	});
 
