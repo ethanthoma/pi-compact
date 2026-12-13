@@ -7,3 +7,4 @@
 !LICENSE-APACHE
 !index.js
 !test/*.mjs
+!.github/workflows/*.yml
