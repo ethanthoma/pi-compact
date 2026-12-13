@@ -23,7 +23,7 @@ test("digest stays bounded and respects firstKeptEntryId across randomized branc
 		const cut = n > 5 ? `e${Math.floor(n / 2)}` : undefined;
 		const digest = build_digest(entries, cut);
 		const text = format_digest(digest);
-		assert.ok(text.length <= 12_000, "summary must stay within 12k chars");
+		assert.ok(text.length <= 20_000, "summary must stay within 20k chars");
 		if (cut) assert.equal(digest.entry_count, Math.floor(n / 2));
 	}
 });

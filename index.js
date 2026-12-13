@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 
-const SUMMARY_CHARS_MAX = 12_000;
-const PRIOR_SUMMARY_CHARS_MAX = 4_500;
+const SUMMARY_CHARS_MAX = 20_000;
+const PRIOR_SUMMARY_CHARS_MAX = 6_000;
 const OLD_BASH_TRIM_CHARS = 4_000;
 const RECENT_KEEP_MESSAGES = 8;
 
@@ -174,10 +174,24 @@ export function build_digest(entries, stop_before_id) {
 				if ((name === "edit" || name === "write") && typeof args.path === "string") {
 					modified_files.add(args.path);
 					raw_chunks.push({ index: idx, kind: "action", text: `${name} ${args.path}` });
+				} else if (name === "read" && typeof args.path === "string") {
+					modified_files.add(args.path);
+				} else if ((name === "search" || name === "find") && typeof args.query === "string") {
+					raw_chunks.push({
+						index: idx,
+						kind: "action",
+						text: `${name}: ${args.query.slice(0, 80)}${args.root ? ` in ${args.root}` : ""}`,
+					});
 				} else if ((name === "edit" || name === "apply_patch") && typeof args.patch === "string") {
 					for (const m of args.patch.matchAll(/^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$/gm)) {
 						modified_files.add(m[1].trim());
 					}
+				} else if (name === "codemode" && typeof args.code === "string") {
+					raw_chunks.push({
+						index: idx,
+						kind: "action",
+						text: `codemode: ${args.code.replace(/\s+/g, " ").slice(0, 140)}`,
+					});
 				} else if (name === "bash" && typeof args.command === "string") {
 					raw_chunks.push({
 						index: idx,
@@ -241,17 +255,21 @@ export function build_digest(entries, stop_before_id) {
 		return { ...chunk, score };
 	});
 
-	// Greedily pack highest-signal chunks up to budget, then restore chronological order.
-	const budget = Math.max(2_000, SUMMARY_CHARS_MAX - prior_summary.length - last_assistant.length - 1_500);
+	// Greedily pack highest-signal unique chunks up to budget, then restore chronological order.
+	const budget = Math.max(4_000, SUMMARY_CHARS_MAX - prior_summary.length - last_assistant.length - 1_500);
 	/** @type {ScoredChunk[]} */
 	const picked = [];
+	/** @type {Set<string>} */
+	const seen_text = new Set();
 	let used = 0;
 	for (const chunk of scored.sort((a, b) => b.score - a.score)) {
+		if (seen_text.has(chunk.text)) continue;
 		const cost = chunk.text.length + 14;
 		if (used + cost > budget) continue;
+		seen_text.add(chunk.text);
 		picked.push(chunk);
 		used += cost;
-		if (picked.length >= 40) break;
+		if (picked.length >= 60) break;
 	}
 	picked.sort((a, b) => a.index - b.index);
 
