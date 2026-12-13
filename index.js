@@ -129,8 +129,8 @@ export default function register(pi) {
 			}
 		}
 	});
-
 	pi.on("context", async (event) => {
+		if (event.messages.length <= 8) return;
 		const res = await worker.call({ operation: "prune", messages: event.messages });
 		if (res.changed) return { messages: res.messages };
 	});

@@ -79,10 +79,10 @@ impl Models {
         out
     }
 
+    #[inline]
     fn encode_semantic(&self, text: &str) -> [f32; BI_EMB] {
         let mut out = [0.0_f32; BI_EMB];
-        let lower = text.to_ascii_lowercase();
-        let bytes = lower.as_bytes();
+        let bytes = text.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             while i < bytes.len() && !is_word_byte(bytes[i]) {
@@ -96,49 +96,56 @@ impl Models {
             if word.len() < 3 {
                 continue;
             }
-            let b0 = (fnv1a(word) as usize) % BI_IN;
-            for (r, slot) in out.iter_mut().enumerate() {
-                *slot += f32::from(WEIGHTS[BI_OFFSET + r * BI_IN + b0] as i8);
+            // Transposed [512][24] layout: 24 contiguous i8 bytes in 1 cache line, auto-vectorized!
+            let b0 = (fnv1a_lower(word) as usize) & (BI_IN - 1);
+            let row0 = &WEIGHTS[BI_OFFSET + b0 * BI_EMB..BI_OFFSET + (b0 + 1) * BI_EMB];
+            for (slot, &q) in out.iter_mut().zip(row0.iter()) {
+                *slot += f32::from(q as i8);
             }
             let max_g = word.len().min(12);
             if max_g >= 3 {
                 for g in 0..=max_g - 3 {
-                    let bg = (fnv1a(&word[g..g + 3]) as usize) % BI_IN;
-                    for (r, slot) in out.iter_mut().enumerate() {
-                        *slot += 0.5 * f32::from(WEIGHTS[BI_OFFSET + r * BI_IN + bg] as i8);
+                    let bg = (fnv1a_lower(&word[g..g + 3]) as usize) & (BI_IN - 1);
+                    let rowg = &WEIGHTS[BI_OFFSET + bg * BI_EMB..BI_OFFSET + (bg + 1) * BI_EMB];
+                    for (slot, &q) in out.iter_mut().zip(rowg.iter()) {
+                        *slot += 0.5 * f32::from(q as i8);
                     }
                 }
             }
         }
         let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+        let inv = 1.0 / norm;
         for v in &mut out {
-            *v /= norm;
+            *v *= inv;
         }
         out
     }
 }
 
+#[inline]
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn fnv1a(bytes: &[u8]) -> u32 {
+#[inline]
+fn fnv1a_lower(bytes: &[u8]) -> u32 {
     let mut h: u32 = 2_166_136_261;
     for &b in bytes {
-        h ^= u32::from(b);
+        h ^= u32::from(b.to_ascii_lowercase());
         h = h.wrapping_mul(16_777_619);
     }
     h
 }
 
+#[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
-fn tokenize(text: &str) -> HashSet<String> {
+/// Zero-allocation FNV-1a token hash set (no String allocations per token!).
+fn tokenize_hashes(text: &str) -> HashSet<u32> {
     let mut set = HashSet::new();
-    let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
+    let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         while i < bytes.len() && !(is_word_byte(bytes[i]) || matches!(bytes[i], b'.' | b'/' | b'-'))
@@ -150,36 +157,72 @@ fn tokenize(text: &str) -> HashSet<String> {
         {
             i += 1;
         }
-        if i - start >= 4
-            && let Ok(s) = std::str::from_utf8(&bytes[start..i])
-        {
-            set.insert(s.to_owned());
+        if i - start >= 4 {
+            set.insert(fnv1a_lower(&bytes[start..i]));
         }
     }
     set
 }
 
+#[inline]
+fn count_overlap(
+    text: &str,
+    goal_hashes: &HashSet<u32>,
+    file_hashes: &HashSet<u32>,
+) -> (usize, usize) {
+    let mut g_ov = 0;
+    let mut f_ov = 0;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (g_ov < 5 || f_ov < 5) {
+        while i < bytes.len() && !(is_word_byte(bytes[i]) || matches!(bytes[i], b'.' | b'/' | b'-'))
+        {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && (is_word_byte(bytes[i]) || matches!(bytes[i], b'.' | b'/' | b'-'))
+        {
+            i += 1;
+        }
+        if i - start >= 4 {
+            let h = fnv1a_lower(&bytes[start..i]);
+            if g_ov < 5 && goal_hashes.contains(&h) {
+                g_ov += 1;
+            }
+            if f_ov < 5 && file_hashes.contains(&h) {
+                f_ov += 1;
+            }
+        }
+    }
+    (g_ov, f_ov)
+}
+
+/// Zero-allocation case-insensitive ASCII keyword check.
 fn has_decision_signal(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "error",
-        "fail",
-        "panic",
-        "root cause",
-        "fixed",
-        "revert",
-        "because",
-        "constraint",
-        "blocked",
-        "regression",
-        "decision",
-        "workaround",
-        "verified",
-        "passed",
-        "commit",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+    const KEYWORDS: &[&[u8]] = &[
+        b"error",
+        b"fail",
+        b"panic",
+        b"root cause",
+        b"fixed",
+        b"revert",
+        b"because",
+        b"constraint",
+        b"blocked",
+        b"regression",
+        b"decision",
+        b"workaround",
+        b"verified",
+        b"passed",
+        b"commit",
+    ];
+    let bytes = text.as_bytes();
+    for kw in KEYWORDS {
+        if bytes.len() >= kw.len() && bytes.windows(kw.len()).any(|w| w.eq_ignore_ascii_case(kw)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_text(content: &Value) -> String {
@@ -471,17 +514,15 @@ impl State {
 
         let goal_slice = &goals[goals.len().saturating_sub(4)..];
         let goal_text = goal_slice.join(" ");
-        let goal_tokens = tokenize(&goal_text);
+        let goal_tokens = tokenize_hashes(&goal_text);
         let goal_emb = (!goal_text.is_empty()).then(|| self.models.encode_semantic(&goal_text));
-        let file_tokens = tokenize(&modified_files.join(" "));
+        let file_tokens = tokenize_hashes(&modified_files.join(" "));
         let total = entry_count.max(1) as f32;
 
         let mut scored: Vec<(usize, &'static str, String, f32)> = raw_chunks
             .into_iter()
             .map(|(idx, kind, text)| {
-                let toks = tokenize(&text);
-                let g_ov = toks.iter().filter(|t| goal_tokens.contains(*t)).count();
-                let f_ov = toks.iter().filter(|t| file_tokens.contains(*t)).count();
+                let (g_ov, f_ov) = count_overlap(&text, &goal_tokens, &file_tokens);
                 let r = (idx as f32) / total;
                 let feats = [
                     if kind == "goal" { 1.0 } else { 0.0 },
