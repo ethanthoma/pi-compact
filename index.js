@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 
 const SUMMARY_CHARS_MAX = 12_000;
+const OLD_BASH_TRIM_CHARS = 4_000;
+const RECENT_KEEP_MESSAGES = 8;
 
 /**
  * @typedef {{
@@ -11,6 +13,89 @@ const SUMMARY_CHARS_MAX = 12_000;
  *   entry_count: number,
  * }} RollingDigest
  */
+
+/**
+ * Tier 1 deterministic pre-pruning for `context` hook.
+ * - Replaces superseded `read` toolResults for the same file path (outside recent turns).
+ * - Collapses old (>4 KiB) `bash` toolResults to head + tail.
+ * Returns `{ changed, messages, chars_saved }` so callers only return `{ messages }`
+ * when something actually changed (preserving prompt-cache prefix otherwise).
+ *
+ * @param {any[]} messages
+ * @returns {{ changed: boolean, messages: any[], chars_saved: number }}
+ */
+export function prune_messages(messages) {
+	assert.ok(Array.isArray(messages), "messages must be an array");
+	if (messages.length <= RECENT_KEEP_MESSAGES) {
+		return { changed: false, messages, chars_saved: 0 };
+	}
+
+	// Map toolCallId -> { name, path } from assistant toolCalls.
+	/** @type {Map<string, { name: string, path: string | null }>} */
+	const call_meta = new Map();
+	/** @type {Map<string, number>} */
+	const latest_read_idx = new Map();
+
+	for (let i = 0; i < messages.length; i++) {
+		const msg = messages[i];
+		if (msg?.role === "assistant" && Array.isArray(msg.content)) {
+			for (const b of msg.content) {
+				if (b?.type !== "toolCall") continue;
+				const path = typeof b.arguments?.path === "string" ? b.arguments.path : null;
+				call_meta.set(b.id, { name: String(b.name ?? ""), path });
+			}
+		} else if (msg?.role === "toolResult" && !msg.isError) {
+			const meta = call_meta.get(msg.toolCallId);
+			if (meta?.name === "read" && meta.path) {
+				latest_read_idx.set(meta.path, i);
+			}
+		}
+	}
+
+	const cutoff = messages.length - RECENT_KEEP_MESSAGES;
+	let changed = false;
+	let chars_saved = 0;
+
+	const out = messages.map((msg, idx) => {
+		if (idx >= cutoff || msg?.role !== "toolResult" || !Array.isArray(msg.content)) {
+			return msg;
+		}
+		const meta = call_meta.get(msg.toolCallId);
+		const text_block = msg.content.find(
+			(/** @type {any} */ b) => b?.type === "text" && typeof b.text === "string",
+		);
+		if (!text_block) return msg;
+
+		// 1. Deduplicate superseded `read` of the same file.
+		if (
+			meta?.name === "read" &&
+			meta.path &&
+			!msg.isError &&
+			latest_read_idx.get(meta.path) !== idx &&
+			text_block.text.length > 200
+		) {
+			const stub = `[pruned superseded read of ${meta.path}; newer read appears later]`;
+			chars_saved += text_block.text.length - stub.length;
+			changed = true;
+			return { ...msg, content: [{ type: "text", text: stub }] };
+		}
+
+		// 2. Collapse old verbose `bash` output to head + tail.
+		if (meta?.name === "bash" && text_block.text.length > OLD_BASH_TRIM_CHARS) {
+			const head = text_block.text.slice(0, 600);
+			const tail = text_block.text.slice(-1200);
+			const omitted = text_block.text.length - head.length - tail.length;
+			const trimmed = `${head}\n\n[... pruned ${omitted} chars from old bash output ...]\n\n${tail}`;
+			chars_saved += text_block.text.length - trimmed.length;
+			changed = true;
+			return { ...msg, content: [{ type: "text", text: trimmed }] };
+		}
+
+		return msg;
+	});
+
+	return { changed, messages: out, chars_saved };
+}
 
 /**
  * Extract a bounded, structured rolling digest from Pi session branch entries.
@@ -124,6 +209,14 @@ export default function register(pi) {
 	/** @type {RollingDigest | null} */
 	let cached_digest = null;
 	let compactions_handled = 0;
+	let total_chars_pruned = 0;
+
+	pi.on("context", async (event) => {
+		const res = prune_messages(event.messages);
+		if (!res.changed) return;
+		total_chars_pruned += res.chars_saved;
+		return { messages: res.messages };
+	});
 
 	pi.on("agent_end", (_event, ctx) => {
 		// Pre-compute rolling digest asynchronously after each turn with zero blocking.
@@ -154,10 +247,10 @@ export default function register(pi) {
 	});
 
 	pi.registerCommand("compact-status", {
-		description: "Show pi-compact async compaction status",
+		description: "Show pi-compact async compaction and pre-pruning status",
 		async handler(_args, ctx) {
 			ctx.ui.notify(
-				`pi-compact active (${compactions_handled} instant compactions in this session)`,
+				`pi-compact active (${compactions_handled} instant compactions, ${(total_chars_pruned / 1000).toFixed(1)}k chars pre-pruned)`,
 				"info",
 			);
 		},
