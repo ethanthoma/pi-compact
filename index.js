@@ -141,9 +141,19 @@ export default function register(pi) {
 
 	pi.on("session_before_compact", async (event) => {
 		if (event.reason === "manual" && event.customInstructions) return;
+		// Pre-trim huge toolResult bodies before IPC so megabytes of old reads never cross stdio.
+		const slim = event.branchEntries.map((e) => {
+			if (e?.message?.role === "toolResult" && Array.isArray(e.message.content)) {
+				const t = e.message.content.find((/** @type {any} */ b) => b?.type === "text" && typeof b.text === "string");
+				if (t && t.text.length > 320) {
+					return { ...e, message: { ...e.message, content: [{ type: "text", text: t.text.slice(0, 320) }] } };
+				}
+			}
+			return e;
+		});
 		const res = await worker.call({
 			operation: "digest",
-			entries: event.branchEntries,
+			entries: slim,
 			stop_before_id: event.preparation.firstKeptEntryId,
 		});
 		return {

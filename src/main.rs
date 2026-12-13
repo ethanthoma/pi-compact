@@ -81,45 +81,128 @@ impl Models {
 
     #[inline]
     fn encode_semantic(&self, text: &str) -> [f32; BI_EMB] {
-        let mut out = [0.0_f32; BI_EMB];
-        let bytes = text.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            while i < bytes.len() && !is_word_byte(bytes[i]) {
-                i += 1;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA support verified at runtime above.
+            return unsafe { encode_semantic_avx2(text.as_bytes()) };
+        }
+        encode_semantic_scalar(text.as_bytes())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn encode_semantic_avx2(bytes: &[u8]) -> [f32; BI_EMB] {
+    use std::arch::x86_64::{
+        _mm_loadl_epi64, _mm256_add_ps, _mm256_cvtepi8_epi32, _mm256_cvtepi32_ps, _mm256_fmadd_ps,
+        _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    };
+    let mut v0 = _mm256_setzero_ps();
+    let mut v1 = _mm256_setzero_ps();
+    let mut v2 = _mm256_setzero_ps();
+    let half = _mm256_set1_ps(0.5);
+    let base_ptr = WEIGHTS.as_ptr().wrapping_add(BI_OFFSET);
+
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && !is_word_byte(bytes[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && is_word_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &bytes[start..i];
+        if word.len() < 3 {
+            continue;
+        }
+        let b0 = (fnv1a_lower(word) as usize) & (BI_IN - 1);
+        let p0 = base_ptr.wrapping_add(b0 * BI_EMB);
+        // SAFETY: b0 < 512, BI_OFFSET + 512 * 24 == WEIGHTS.len(), each load reads 8 bytes in bounds.
+        let r0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(p0.cast()) }));
+        let r1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe {
+            _mm_loadl_epi64(p0.wrapping_add(8).cast())
+        }));
+        let r2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe {
+            _mm_loadl_epi64(p0.wrapping_add(16).cast())
+        }));
+        v0 = _mm256_add_ps(v0, r0);
+        v1 = _mm256_add_ps(v1, r1);
+        v2 = _mm256_add_ps(v2, r2);
+
+        let max_g = word.len().min(12);
+        if max_g >= 3 {
+            for g in 0..=max_g - 3 {
+                let bg = (fnv1a_lower(&word[g..g + 3]) as usize) & (BI_IN - 1);
+                let pg = base_ptr.wrapping_add(bg * BI_EMB);
+                let g0 =
+                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(pg.cast()) }));
+                let g1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe {
+                    _mm_loadl_epi64(pg.wrapping_add(8).cast())
+                }));
+                let g2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe {
+                    _mm_loadl_epi64(pg.wrapping_add(16).cast())
+                }));
+                v0 = _mm256_fmadd_ps(half, g0, v0);
+                v1 = _mm256_fmadd_ps(half, g1, v1);
+                v2 = _mm256_fmadd_ps(half, g2, v2);
             }
-            let start = i;
-            while i < bytes.len() && is_word_byte(bytes[i]) {
-                i += 1;
-            }
-            let word = &bytes[start..i];
-            if word.len() < 3 {
-                continue;
-            }
-            // Transposed [512][24] layout: 24 contiguous i8 bytes in 1 cache line, auto-vectorized!
-            let b0 = (fnv1a_lower(word) as usize) & (BI_IN - 1);
-            let row0 = &WEIGHTS[BI_OFFSET + b0 * BI_EMB..BI_OFFSET + (b0 + 1) * BI_EMB];
-            for (slot, &q) in out.iter_mut().zip(row0.iter()) {
-                *slot += f32::from(q as i8);
-            }
-            let max_g = word.len().min(12);
-            if max_g >= 3 {
-                for g in 0..=max_g - 3 {
-                    let bg = (fnv1a_lower(&word[g..g + 3]) as usize) & (BI_IN - 1);
-                    let rowg = &WEIGHTS[BI_OFFSET + bg * BI_EMB..BI_OFFSET + (bg + 1) * BI_EMB];
-                    for (slot, &q) in out.iter_mut().zip(rowg.iter()) {
-                        *slot += 0.5 * f32::from(q as i8);
-                    }
+        }
+    }
+    let mut out = [0.0_f32; BI_EMB];
+    let mut sq = [0.0_f32; BI_EMB];
+    // SAFETY: out and sq have 24 f32 elements (3 x 8 lanes).
+    unsafe {
+        _mm256_storeu_ps(sq.as_mut_ptr(), _mm256_mul_ps(v0, v0));
+        _mm256_storeu_ps(sq.as_mut_ptr().add(8), _mm256_mul_ps(v1, v1));
+        _mm256_storeu_ps(sq.as_mut_ptr().add(16), _mm256_mul_ps(v2, v2));
+    }
+    let inv = _mm256_set1_ps(1.0 / sq.iter().sum::<f32>().sqrt().max(1e-6));
+    unsafe {
+        _mm256_storeu_ps(out.as_mut_ptr(), _mm256_mul_ps(v0, inv));
+        _mm256_storeu_ps(out.as_mut_ptr().add(8), _mm256_mul_ps(v1, inv));
+        _mm256_storeu_ps(out.as_mut_ptr().add(16), _mm256_mul_ps(v2, inv));
+    }
+    out
+}
+
+fn encode_semantic_scalar(bytes: &[u8]) -> [f32; BI_EMB] {
+    let mut out = [0.0_f32; BI_EMB];
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && !is_word_byte(bytes[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && is_word_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &bytes[start..i];
+        if word.len() < 3 {
+            continue;
+        }
+        let b0 = (fnv1a_lower(word) as usize) & (BI_IN - 1);
+        let row0 = &WEIGHTS[BI_OFFSET + b0 * BI_EMB..BI_OFFSET + (b0 + 1) * BI_EMB];
+        for (slot, &q) in out.iter_mut().zip(row0.iter()) {
+            *slot += f32::from(q as i8);
+        }
+        let max_g = word.len().min(12);
+        if max_g >= 3 {
+            for g in 0..=max_g - 3 {
+                let bg = (fnv1a_lower(&word[g..g + 3]) as usize) & (BI_IN - 1);
+                let rowg = &WEIGHTS[BI_OFFSET + bg * BI_EMB..BI_OFFSET + (bg + 1) * BI_EMB];
+                for (slot, &q) in out.iter_mut().zip(rowg.iter()) {
+                    *slot += 0.5 * f32::from(q as i8);
                 }
             }
         }
-        let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
-        let inv = 1.0 / norm;
-        for v in &mut out {
-            *v *= inv;
-        }
-        out
     }
+    let inv = 1.0 / out.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+    for v in &mut out {
+        *v *= inv;
+    }
+    out
 }
 
 #[inline]
@@ -142,9 +225,26 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
-/// Zero-allocation FNV-1a token hash set (no String allocations per token!).
-fn tokenize_hashes(text: &str) -> HashSet<u32> {
-    let mut set = HashSet::new();
+/// Register-resident 256-bit Bloom filter: zero heap allocation, 2-cycle lookup.
+#[derive(Default)]
+struct Bloom256([u64; 4]);
+
+impl Bloom256 {
+    #[inline]
+    fn insert(&mut self, h: u32) {
+        self.0[(h & 3) as usize] |= 1_u64 << ((h >> 2) & 63);
+        self.0[((h >> 8) & 3) as usize] |= 1_u64 << ((h >> 10) & 63);
+    }
+
+    #[inline]
+    fn contains(&self, h: u32) -> bool {
+        (self.0[(h & 3) as usize] & (1_u64 << ((h >> 2) & 63))) != 0
+            && (self.0[((h >> 8) & 3) as usize] & (1_u64 << ((h >> 10) & 63))) != 0
+    }
+}
+
+fn tokenize_hashes(text: &str) -> Bloom256 {
+    let mut bloom = Bloom256::default();
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -158,18 +258,14 @@ fn tokenize_hashes(text: &str) -> HashSet<u32> {
             i += 1;
         }
         if i - start >= 4 {
-            set.insert(fnv1a_lower(&bytes[start..i]));
+            bloom.insert(fnv1a_lower(&bytes[start..i]));
         }
     }
-    set
+    bloom
 }
 
 #[inline]
-fn count_overlap(
-    text: &str,
-    goal_hashes: &HashSet<u32>,
-    file_hashes: &HashSet<u32>,
-) -> (usize, usize) {
+fn count_overlap(text: &str, goal_hashes: &Bloom256, file_hashes: &Bloom256) -> (usize, usize) {
     let mut g_ov = 0;
     let mut f_ov = 0;
     let bytes = text.as_bytes();
@@ -186,10 +282,10 @@ fn count_overlap(
         }
         if i - start >= 4 {
             let h = fnv1a_lower(&bytes[start..i]);
-            if g_ov < 5 && goal_hashes.contains(&h) {
+            if g_ov < 5 && goal_hashes.contains(h) {
                 g_ov += 1;
             }
-            if f_ov < 5 && file_hashes.contains(&h) {
+            if f_ov < 5 && file_hashes.contains(h) {
                 f_ov += 1;
             }
         }
