@@ -26,8 +26,7 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./src
-                ./mlp_weights.json
-                ./bi_encoder.json
+                ./weights.bin
                 ./index.js
               ];
             };

@@ -10,8 +10,7 @@
 !LICENSE-MIT
 !LICENSE-APACHE
 !index.js
-!mlp_weights.json
-!bi_encoder.json
+!weights.bin
 !src/*.rs
 !.github/workflows/*.yml
 /target/

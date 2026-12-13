@@ -47,60 +47,40 @@ struct TreeNode {
     done: bool,
 }
 
-#[derive(Deserialize)]
-struct MlpWeights {
-    w1: Vec<Vec<f32>>,
-    b1: Vec<f32>,
-    w2: Vec<f32>,
-    b2: f32,
+const WEIGHTS: &[u8; 13_540] = include_bytes!("../weights.bin");
+const BI_IN: usize = 512;
+const BI_EMB: usize = 24;
+const BI_OFFSET: usize = 1_252;
+
+fn read_f32(offset: usize) -> f32 {
+    f32::from_le_bytes([
+        WEIGHTS[offset],
+        WEIGHTS[offset + 1],
+        WEIGHTS[offset + 2],
+        WEIGHTS[offset + 3],
+    ])
 }
 
-#[derive(Deserialize)]
-struct BiMeta {
-    d_in: usize,
-    d_emb: usize,
-    q_b64: String,
-}
-
-struct Models {
-    mlp: MlpWeights,
-    bi_in: usize,
-    bi_emb: usize,
-    bi_q: Vec<i8>,
-}
+struct Models;
 
 impl Models {
-    fn load() -> io::Result<Self> {
-        let mlp: MlpWeights =
-            serde_json::from_str(include_str!("../mlp_weights.json")).map_err(io::Error::other)?;
-        let bi: BiMeta =
-            serde_json::from_str(include_str!("../bi_encoder.json")).map_err(io::Error::other)?;
-        let raw = decode_b64(&bi.q_b64)?;
-        let bi_q: Vec<i8> = raw.into_iter().map(|b| b as i8).collect();
-        Ok(Self {
-            mlp,
-            bi_in: bi.d_in,
-            bi_emb: bi.d_emb,
-            bi_q,
-        })
-    }
-
     fn score_mlp(&self, x: &[f32; 11]) -> f32 {
-        let mut out = self.mlp.b2;
-        for (h, row) in self.mlp.w1.iter().enumerate() {
-            let mut acc = self.mlp.b1[h];
-            for (w, &v) in row.iter().zip(x.iter()) {
-                acc += w * v;
+        let mut out = read_f32(1_248);
+        for h in 0..24 {
+            let mut acc = read_f32(1_056 + h * 4);
+            let row_off = h * 11 * 4;
+            for (i, &v) in x.iter().enumerate() {
+                acc += read_f32(row_off + i * 4) * v;
             }
             if acc > 0.0 {
-                out += self.mlp.w2[h] * acc;
+                out += read_f32(1_152 + h * 4) * acc;
             }
         }
         out
     }
 
-    fn encode_semantic(&self, text: &str) -> Vec<f32> {
-        let mut out = vec![0.0_f32; self.bi_emb];
+    fn encode_semantic(&self, text: &str) -> [f32; BI_EMB] {
+        let mut out = [0.0_f32; BI_EMB];
         let lower = text.to_ascii_lowercase();
         let bytes = lower.as_bytes();
         let mut i = 0;
@@ -116,16 +96,16 @@ impl Models {
             if word.len() < 3 {
                 continue;
             }
-            let b0 = (fnv1a(word) as usize) % self.bi_in;
+            let b0 = (fnv1a(word) as usize) % BI_IN;
             for (r, slot) in out.iter_mut().enumerate() {
-                *slot += f32::from(self.bi_q[r * self.bi_in + b0]);
+                *slot += f32::from(WEIGHTS[BI_OFFSET + r * BI_IN + b0] as i8);
             }
             let max_g = word.len().min(12);
             if max_g >= 3 {
                 for g in 0..=max_g - 3 {
-                    let bg = (fnv1a(&word[g..g + 3]) as usize) % self.bi_in;
+                    let bg = (fnv1a(&word[g..g + 3]) as usize) % BI_IN;
                     for (r, slot) in out.iter_mut().enumerate() {
-                        *slot += 0.5 * f32::from(self.bi_q[r * self.bi_in + bg]);
+                        *slot += 0.5 * f32::from(WEIGHTS[BI_OFFSET + r * BI_IN + bg] as i8);
                     }
                 }
             }
@@ -149,30 +129,6 @@ fn fnv1a(bytes: &[u8]) -> u32 {
         h = h.wrapping_mul(16_777_619);
     }
     h
-}
-
-fn decode_b64(input: &str) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0_u32;
-    let mut bits = 0_u32;
-    for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            _ => return Err(io::Error::other("Invalid base64 byte")),
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
-        }
-    }
-    Ok(out)
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -265,7 +221,7 @@ struct State {
 impl State {
     fn new() -> io::Result<Self> {
         Ok(Self {
-            models: Models::load()?,
+            models: Models,
             tree: HashMap::new(),
             turn: 0,
             compactions: 0,
