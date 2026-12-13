@@ -313,13 +313,125 @@ export function format_digest(digest) {
 	assert.ok(out.length <= SUMMARY_CHARS_MAX, "compaction summary must stay bounded");
 	return out;
 }
+/**
+ * @typedef {{
+ *   scope: string,
+ *   notes: string[],
+ *   hits: number,
+ *   last_turn: number,
+ *   done: boolean,
+ * }} TreeNode
+ */
+
+/**
+ * Compute frecency score (frequency * recency decay, cooled when marked done).
+ * @param {TreeNode} node
+ * @param {number} current_turn
+ * @returns {number}
+ */
+export function frecency_score(node, current_turn) {
+	const age = Math.max(0, current_turn - node.last_turn);
+	const base = node.hits / (1 + age * 0.15);
+	return node.done ? base * 0.25 : base;
+}
+
+/**
+ * Render top frecency-ranked hierarchical context tree nodes.
+ * @param {Map<string, TreeNode>} tree
+ * @param {number} current_turn
+ * @param {number} [limit]
+ * @returns {string[]}
+ */
+export function render_context_tree(tree, current_turn, limit = 16) {
+	return [...tree.values()]
+		.sort((a, b) => frecency_score(b, current_turn) - frecency_score(a, current_turn))
+		.slice(0, limit)
+		.sort((a, b) => a.scope.localeCompare(b.scope))
+		.map((node) => {
+			const tag = node.done ? " [done]" : "";
+			return `- \`${node.scope}\`${tag}: ${node.notes.slice(-3).join(" | ")}`;
+		});
+}
 
 /** @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi */
 export default function register(pi) {
 	/** @type {RollingDigest | null} */
 	let cached_digest = null;
+	/** @type {Map<string, TreeNode>} */
+	const context_tree = new Map();
+	let turn_counter = 0;
 	let compactions_handled = 0;
 	let total_chars_pruned = 0;
+
+	pi.registerTool({
+		name: "pin_context",
+		label: "Pin Context",
+		description:
+			"Pin a high-signal decision, invariant, or rejected hypothesis into the hierarchical frecency-ranked context tree (e.g. scope: 'auth/oauth' or 'monitor/wakeups'). Pinned nodes survive compaction verbatim and decay automatically via frecency when marked done or unused.",
+		promptSnippet: "Pin key decisions/invariants into the compaction-safe context tree",
+		parameters: /** @type {any} */ ({
+			type: "object",
+			properties: {
+				scope: {
+					type: "string",
+					minLength: 1,
+					maxLength: 120,
+					description: "Hierarchical scope path (e.g. 'root', 'auth/oauth', 'build/nix')",
+				},
+				note: {
+					type: "string",
+					minLength: 1,
+					maxLength: 400,
+					description: "Concise decision, constraint, or dead-end to preserve",
+				},
+				done: {
+					type: "boolean",
+					description: "Mark this subtask scope as finished so it cools off via frecency",
+				},
+			},
+			required: ["scope", "note"],
+		}),
+		async execute(_id, params) {
+			const scope = String(params.scope).trim().replace(/^\/+|\/+$/g, "") || "root";
+			const note = String(params.note).trim();
+			const existing = context_tree.get(scope);
+			/** @type {TreeNode} */
+			const node = existing
+				? {
+						scope,
+						notes: existing.notes.includes(note)
+							? existing.notes
+							: [...existing.notes.slice(-4), note],
+						hits: existing.hits + 1,
+						last_turn: turn_counter,
+						done: Boolean(params.done ?? existing.done),
+					}
+				: {
+						scope,
+						notes: [note],
+						hits: 1,
+						last_turn: turn_counter,
+						done: Boolean(params.done),
+					};
+			context_tree.set(scope, node);
+			pi.appendEntry("pi-compact-tree", node);
+			const payload = { kind: "pinned", scope, hits: node.hits, done: node.done, total_nodes: context_tree.size };
+			return {
+				content: [{ type: /** @type {"text"} */ ("text"), text: `Pinned [${scope}]: ${note}` }],
+				details: payload,
+				structuredContent: payload,
+				isError: false,
+			};
+		},
+	});
+
+	pi.on("session_start", (_event, ctx) => {
+		for (const entry of ctx.sessionManager.getEntries()) {
+			if (entry?.type === "custom" && entry.customType === "pi-compact-tree" && entry.data?.scope) {
+				context_tree.set(entry.data.scope, entry.data);
+			}
+		}
+	});
 
 	pi.on("context", async (event) => {
 		const res = prune_messages(event.messages);
@@ -329,6 +441,7 @@ export default function register(pi) {
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
+		turn_counter += 1;
 		setImmediate(() => {
 			try {
 				cached_digest = build_digest(ctx.sessionManager.getBranch());
@@ -343,7 +456,12 @@ export default function register(pi) {
 		const digest =
 			build_digest(event.branchEntries, event.preparation.firstKeptEntryId) ??
 			cached_digest;
-		const summary = format_digest(digest);
+		const tree_lines = render_context_tree(context_tree, turn_counter);
+		const tree_block =
+			tree_lines.length > 0
+				? `### Pinned Context Tree (by frecency)\n${tree_lines.join("\n")}\n\n`
+				: "";
+		const summary = `${tree_block}${format_digest(digest)}`.slice(0, SUMMARY_CHARS_MAX);
 		compactions_handled += 1;
 		return {
 			compaction: {
@@ -355,10 +473,10 @@ export default function register(pi) {
 	});
 
 	pi.registerCommand("compact-status", {
-		description: "Show pi-compact async compaction and pre-pruning status",
+		description: "Show pi-compact async compaction, pre-pruning, and context tree status",
 		async handler(_args, ctx) {
 			ctx.ui.notify(
-				`pi-compact active (${compactions_handled} instant compactions, ${(total_chars_pruned / 1000).toFixed(1)}k chars pre-pruned)`,
+				`pi-compact active (${compactions_handled} instant compactions, ${(total_chars_pruned / 1000).toFixed(1)}k chars pre-pruned, ${context_tree.size} pinned tree nodes)`,
 				"info",
 			);
 		},

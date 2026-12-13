@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { build_digest, format_digest, prune_messages } from "../index.js";
+import { build_digest, format_digest, frecency_score, prune_messages, render_context_tree } from "../index.js";
 
 test("digest stays bounded and respects firstKeptEntryId across randomized branches", () => {
 	for (let n = 0; n < 100; n++) {
@@ -56,4 +56,16 @@ test("prune_messages deduplicates superseded reads, trims old bash output, and p
 	// Second pass is idempotent (changed === false, preserving prompt cache)
 	const second = prune_messages(res.messages);
 	assert.equal(second.changed, false);
+});
+
+test("frecency_score decays with age and cools finished scopes", () => {
+	const hot = { scope: "auth/oauth", notes: ["use dpop"], hits: 3, last_turn: 10, done: false };
+	const cold = { scope: "auth/old", notes: ["tried basic"], hits: 3, last_turn: 10, done: true };
+	const stale = { scope: "build/nix", notes: ["flake"], hits: 1, last_turn: 0, done: false };
+	assert.ok(frecency_score(hot, 12) > frecency_score(cold, 12));
+	assert.ok(frecency_score(hot, 12) > frecency_score(stale, 12));
+	const tree = new Map([[hot.scope, hot], [cold.scope, cold], [stale.scope, stale]]);
+	const rendered = render_context_tree(tree, 12, 2);
+	assert.equal(rendered.length, 2);
+	assert.ok(rendered.some((l) => l.includes("auth/oauth")));
 });
