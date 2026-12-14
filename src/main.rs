@@ -3,6 +3,17 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 
+mod facts;
+fn tokenizer_name() -> &'static str {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if fast::count("test").is_some() {
+        return "toks";
+    }
+    "tiktoken-rs"
+}
 const DEFAULT_BUDGET: usize = 5_000;
 const MAX_BUDGET: usize = 24_000;
 
@@ -11,20 +22,10 @@ struct Check {
     command: String,
     failed: bool,
     stale: bool,
-}
-
-// Observations, not claims that an exit code proves correctness.
-fn record_check(checks: &mut Vec<Check>, command: &str, failed: bool) {
-    if command.len() > 512 {
-        return;
-    }
-    checks.retain(|c| c.command != command);
-    checks.push(Check {
-        command: command.to_owned(),
-        failed,
-        stale: false,
-    });
-    checks.drain(..checks.len().saturating_sub(8));
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    generation: u64,
 }
 
 fn budget(entries: usize, files: usize, cap: usize) -> usize {
@@ -32,11 +33,83 @@ fn budget(entries: usize, files: usize, cap: usize) -> usize {
     target.min(cap).min(MAX_BUDGET)
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod fast {
+    use sha2::{Digest, Sha256};
+    use std::{cell::RefCell, io::Read, thread::JoinHandle};
+    use toks::{EncodeFlags, Encoder, Tier, Tokenizer};
+
+    enum Backend {
+        Loading(JoinHandle<Option<Tokenizer>>),
+        Ready(Encoder),
+        Fallback,
+    }
+    thread_local! {static BACKEND:RefCell<Backend>=const {RefCell::new(Backend::Fallback)};}
+    pub fn start() {
+        let path = std::env::var_os("PI_COMPACT_TOKENIZER")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| std::path::PathBuf::from(h).join(".cache/pi-compact/o200k.json"))
+            });
+        let Some(path) = path.filter(|p| p.is_file()) else {
+            return;
+        };
+        let task = std::thread::spawn(move || {
+            let mut data = Vec::new();
+            std::fs::File::open(path)
+                .ok()?
+                .take(27_868_175)
+                .read_to_end(&mut data)
+                .ok()?;
+            if data.len() != 27_868_174
+                || format!("{:x}", Sha256::digest(&data))
+                    != "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3"
+            {
+                return None;
+            }
+            Tokenizer::from_bytes(&data, Tier::Auto).ok()
+        });
+        BACKEND.with_borrow_mut(|b| *b = Backend::Loading(task));
+    }
+    pub fn count(text: &str) -> Option<usize> {
+        BACKEND.with_borrow_mut(|backend| {
+            if matches!(backend,Backend::Loading(task) if task.is_finished())
+                && let Backend::Loading(task) = std::mem::replace(backend, Backend::Fallback)
+                && let Ok(Some(model)) = task.join()
+                && let Ok(encoder) = model.encoder(Default::default())
+            {
+                *backend = Backend::Ready(encoder);
+            }
+            if let Backend::Ready(e) = backend {
+                e.encode_into(text.as_bytes(), EncodeFlags::NONE, &mut [])
+                    .ok()
+            } else {
+                None
+            }
+        })
+    }
+}
+
+fn measure(text: &str) -> usize {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(count) = fast::count(text) {
+        return count;
+    }
+    tiktoken_rs::o200k_base_singleton().count_ordinary(text)
+}
+
 fn token_count(text: &str) -> usize {
     // Scope cached plaintext to one worker. Large rendered summaries aren't reused.
     thread_local! { static COUNTS: std::cell::RefCell<HashMap<String,usize>>=std::cell::RefCell::new(HashMap::new()); }
     if text.len() > 1024 {
-        return tiktoken_rs::o200k_base_singleton().count_ordinary(text);
+        return measure(text);
     }
     COUNTS.with_borrow_mut(|cache| {
         if let Some(count) = cache.get(text) {
@@ -45,7 +118,7 @@ fn token_count(text: &str) -> usize {
         if cache.len() >= 2048 {
             cache.clear();
         }
-        let count = tiktoken_rs::o200k_base_singleton().count_ordinary(text);
+        let count = measure(text);
         cache.insert(text.to_owned(), count);
         count
     })
@@ -67,6 +140,8 @@ fn excerpt(text: &str, limit: usize) -> String {
 #[derive(Default, Deserialize, Serialize)]
 
 struct Memory {
+    #[serde(default)]
+    facts: facts::Facts,
     #[serde(default)]
     failures: Vec<String>,
     #[serde(default)]
@@ -403,6 +478,34 @@ fn terms(text: &str) -> impl Iterator<Item = &str> {
         .filter(|s| s.len() >= 4)
 }
 
+// Keep distinct paths, flags and identifiers. Defer repetitive evidence instead
+// of deleting it: a near-duplicate can still be valuable with a large budget.
+fn diversify(items: &mut Vec<(usize, &'static str, String, f32)>) {
+    items.sort_by(|a, b| b.3.total_cmp(&a.3));
+    let mut covered = HashSet::new();
+    let mut seen = HashSet::new();
+    items.retain(|item| item.1 != "goal" && seen.insert(item.2.clone()));
+    for (_, _, text, score) in items.iter_mut().take(256) {
+        let words: HashSet<_> = terms(text).take(64).collect();
+        if words.is_empty() {
+            continue;
+        }
+        // Identifiers with numbers frequently distinguish separate runs or cases.
+        let novel_id = words
+            .iter()
+            .any(|w| w.bytes().any(|b| b.is_ascii_digit()) && !covered.contains(*w));
+        let repeated = words.iter().filter(|word| covered.contains(**word)).count();
+        let overlap = repeated as f32 / words.len() as f32;
+        if !novel_id && overlap >= 0.78 {
+            *score -= overlap * 0.22;
+        }
+        if novel_id || overlap < 0.85 {
+            covered.extend(words.into_iter().map(str::to_owned));
+        }
+    }
+    items.sort_by(|a, b| b.3.total_cmp(&a.3));
+}
+
 fn count_overlap(text: &str, goals: &HashSet<&str>, files: &HashSet<&str>) -> (usize, usize) {
     let lower = text.to_ascii_lowercase();
     let mut goal = 0;
@@ -616,6 +719,7 @@ impl State {
 
     fn digest(&mut self, entries: &[Value], stop_before_id: Option<&str>) -> (String, Memory) {
         let Memory {
+            mut facts,
             mut checks,
             mut failures,
             mut constraints,
@@ -631,8 +735,6 @@ impl State {
             .and_then(|m| serde_json::from_value(m.clone()).ok())
             .unwrap_or_default();
         last_assistant = clip(&last_assistant, 1200);
-        let mut commands = HashMap::new();
-        let mut calls = HashMap::new();
         let mut raw_chunks: Vec<(usize, &'static str, String)> = Vec::new();
         let mut entry_count = 0_usize;
 
@@ -657,7 +759,6 @@ impl State {
                 jobs.retain(|(key, _)| key != id);
                 jobs.push((clip(id, 36), clip(state, 32)));
             }
-            let prior_files = modified_files.len();
             for call in entry["calls"].as_array().into_iter().flatten() {
                 if call["status"] == "error" {
                     failures.push(format!("Child tool reported error: {}", call["name"]));
@@ -667,12 +768,15 @@ impl State {
                         .as_str()
                         .and_then(|a| serde_json::from_str::<Value>(a).ok())
                 {
-                    modified_files.extend(changed_paths(&args));
-                }
-            }
-            if modified_files.len() != prior_files {
-                for check in &mut checks {
-                    check.stale = true;
+                    for path in changed_paths(&args) {
+                        facts.change(
+                            &path,
+                            None,
+                            entry["id"].as_str().unwrap_or("codemode"),
+                            &mut checks,
+                        );
+                        modified_files.push(path);
+                    }
                 }
             }
             let Some(msg) = entry.get("message") else {
@@ -721,33 +825,10 @@ impl State {
                     {
                         references.push(path.to_owned());
                     }
-                    if matches!(name, "edit" | "write" | "apply_patch")
-                        && let Some(id) = b["id"].as_str()
+                    facts.observe_call(b);
+                    if matches!(name, "bash" | "monitor")
+                        && let Some(cmd) = args["command"].as_str()
                     {
-                        calls.insert(id, (name, changed_paths(args)));
-                    } else if matches!(name, "bash" | "monitor")
-                        && let Some(cmd) = args.get("command").and_then(Value::as_str)
-                    {
-                        if name == "bash"
-                            && let Some(id) = b["id"].as_str()
-                            && [
-                                "cargo test",
-                                "cargo check",
-                                "cargo clippy",
-                                "npm test",
-                                "pytest",
-                                "nix build",
-                            ]
-                            .iter()
-                            .any(|prefix| {
-                                cmd == *prefix
-                                    || cmd
-                                        .strip_prefix(prefix)
-                                        .is_some_and(|tail| tail.starts_with(' '))
-                            })
-                        {
-                            commands.insert(id, cmd);
-                        }
                         let one_line = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
                         raw_chunks.push((
                             idx,
@@ -778,24 +859,7 @@ impl State {
                     .get("toolName")
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
-                if let Some((name, paths)) =
-                    msg["toolCallId"].as_str().and_then(|id| calls.remove(id))
-                    && name == tool
-                    && msg["isError"] == false
-                {
-                    for check in &mut checks {
-                        check.stale = true;
-                    }
-                    modified_files.extend(paths);
-                }
-                if tool == "bash"
-                    && let Some(command) = msg["toolCallId"]
-                        .as_str()
-                        .and_then(|id| commands.remove(id))
-                    && let Some(failed) = msg["isError"].as_bool()
-                {
-                    record_check(&mut checks, command, failed);
-                }
+                facts.observe_result(entry, &mut checks, &mut modified_files);
                 if is_err && !txt.is_empty() {
                     failures.push(format!("{tool}: {}", excerpt(&txt, 280)));
                     raw_chunks.push((
@@ -897,15 +961,11 @@ impl State {
             })
             .collect();
 
-        scored.sort_by(|a, b| b.3.total_cmp(&a.3));
+        diversify(&mut scored);
         let budget = self.token_limit;
         let mut picked = Vec::new();
-        let mut seen = HashSet::new();
         let mut used = 0_usize;
         for item in scored {
-            if item.1 == "goal" || !seen.insert(item.2.clone()) {
-                continue;
-            }
             if used + 32 >= budget {
                 break;
             }
@@ -935,26 +995,13 @@ impl State {
                 sections.push(format!("`{}`{tag}: {}", node.scope, tail.join(" | ")));
             }
         }
+
         let mut out = "## Compacted Context (pi-compact)".to_owned();
         if !last_assistant.is_empty() {
             out.push_str("\n### Latest Assistant State\n");
             out.push_str(&last_assistant);
         }
-        let observations: Vec<_> = checks
-            .iter()
-            .map(|c| {
-                format!(
-                    "{}{}: {}",
-                    if c.failed {
-                        "reported error"
-                    } else {
-                        "returned without error"
-                    },
-                    if c.stale { " before later edits" } else { "" },
-                    c.command
-                )
-            })
-            .collect();
+        let observations: Vec<_> = checks.iter().map(|c| facts.check_summary(c)).collect();
         section(&mut out, "User Goals & Requests", &goals, 700);
         let older: Vec<_> = constraints
             .iter()
@@ -970,8 +1017,14 @@ impl State {
         section(&mut out, "Earlier user constraints", &older, 300);
         section(&mut out, "Pinned Context Tree", &sections, 650);
         section(&mut out, "Last check outcomes", &observations, 400);
+        let changed: Vec<_> = modified_files.iter().map(|p| facts.describe(p)).collect();
+        section(
+            &mut out,
+            "Modified Files",
+            &changed,
+            (budget / 6).clamp(500, 1600),
+        );
         section(&mut out, "Referenced files", &references, 320);
-        section(&mut out, "Modified Files", &modified_files, 540);
         let statuses: Vec<_> = jobs
             .iter()
             .map(|(id, state)| format!("{id}: {state}"))
@@ -1016,6 +1069,7 @@ impl State {
             out,
             Memory {
                 goals,
+                facts,
                 checks,
                 failures,
                 constraints,
@@ -1045,11 +1099,21 @@ impl State {
                     limit.min(cap)
                 } else if token_cap.is_some() {
                     budget(
-                        entries.len(),
+                        entries.len()
+                            + entries
+                                .first()
+                                .and_then(|e| e.pointer("/memory/evidence"))
+                                .and_then(Value::as_array)
+                                .map_or(0, |e| e.len() * 4),
                         entries
                             .iter()
                             .filter(|e| {
-                                matches!(e["message"]["toolName"].as_str(), Some("edit" | "write"))
+                                e["message"]["isError"] == false
+                                    && e["outcome"]["changed"] != false
+                                    && matches!(
+                                        e["message"]["toolName"].as_str(),
+                                        Some("edit" | "write")
+                                    )
                             })
                             .count(),
                         cap,
@@ -1107,6 +1171,7 @@ impl State {
             Request::Status => json!({
                 "compactions": self.compactions,
                 "chars_pruned": self.chars_pruned,
+                "tokenizer":tokenizer_name(),
                 "model": if self.personal { "personal" } else { "bundled" },
                 "token_limit":self.token_limit,
                 "pinned_nodes": self.tree.len(),
@@ -1118,6 +1183,11 @@ impl State {
 fn serve() -> io::Result<()> {
     let mut state = State::new()?;
     decode_model(PUBLIC_MODEL)?;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fast::start();
     state.personal = load_model()?;
     let mut reader = BufReader::new(io::stdin().lock());
     let mut stdout = io::stdout().lock();
@@ -1178,18 +1248,52 @@ mod tests {
     }
 
     #[test]
-    fn check_supersession_and_budget_bounds() {
-        let mut checks = Vec::new();
-        record_check(&mut checks, "cargo test a", true);
-        record_check(&mut checks, "cargo test b", false);
-        record_check(&mut checks, "cargo test a", false);
-        assert_eq!(checks.len(), 2);
-        assert!(!checks[1].failed);
+    fn check_supersession_and_budget_bounds() -> io::Result<()> {
+        let mut state = State::new()?;
+        let mut entries = vec![];
+        for (id, command, failed) in [
+            ("a", "cargo test a", true),
+            ("b", "cargo test b", false),
+            ("c", "cargo test a", false),
+        ] {
+            entries.push(json!({"message":{"role":"assistant","content":[{"type":"toolCall","id":id,"name":"bash","arguments":{"command":command}}]}}));
+            entries.push(json!({"message":{"role":"toolResult","toolCallId":id,"toolName":"bash","isError":failed}}));
+        }
+        let (_, memory) = state.digest(&entries, None);
+        assert_eq!(memory.checks.len(), 2);
+        assert!(!memory.checks[1].failed);
         assert_eq!(budget(4000, 100, 100_000), MAX_BUDGET);
         assert_eq!(budget(1, 1, 800), 800);
         let mut bad = PUBLIC_MODEL.to_vec();
         bad[100] ^= 1;
         assert!(decode_model(&bad).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_preserves_distinct_topics_before_repeated_details() {
+        let mut items = vec![
+            (
+                1,
+                "decision",
+                "parse config failed src/code.rs".to_string(),
+                1.0,
+            ),
+            (
+                2,
+                "decision",
+                "parse config failed src/code.rs twice".to_string(),
+                0.99,
+            ),
+            (
+                3,
+                "action",
+                "lib/audio.rs sample rate 44100".to_string(),
+                0.9,
+            ),
+        ];
+        diversify(&mut items);
+        assert_eq!(items[1].0, 3);
     }
 
     #[test]

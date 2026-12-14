@@ -12,6 +12,9 @@ serde_json = "1"
 sha2 = "0.10"
 tiktoken-rs = "0.12.1"
 
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+toks = { git = "https://github.com/matterstate/toks", rev = "ed4768eaa59da0a3329e732a2fc10c6c1b87215b" }
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"

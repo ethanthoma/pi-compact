@@ -234,7 +234,14 @@ export default function register(pi) {
 			const calls = toolName === "codemode" && Array.isArray(details?.calls)
 				? details.calls.filter(c => ["edit", "write"].includes(c.name) || c.status === "error").slice(-100).map(c => ({name:c.name,status:c.status,args:c.args})) : [];
 			const job = toolName === "monitor" && details?.id ? {id:details.id,state:details.state} : undefined;
-			entries.push({job, calls, message: { role, toolCallId:entry.message.toolCallId, toolName, isError, content: typeof content === "string" ? content : blocks } });
+			const outcome = role === "toolResult" && ["edit", "write", "read", "apply_patch"].includes(toolName) && details
+				? { kind: details.kind, path: details.path, revision: details.revision, changed: details.changed,
+					files: Array.isArray(details.files) ? details.files.slice(0, 50).map(({ path, revision, changed }) => ({ path, revision, changed })) : undefined }
+				: undefined;
+			entries.push({ id: entry.id, outcome, job, calls, message: {
+				role, toolCallId: entry.message.toolCallId, toolName, isError,
+				content: typeof content === "string" ? content : blocks,
+			} });
 		}
 		const settings = event.preparation.settings;
 		const window = ctx?.model?.contextWindow;
@@ -257,7 +264,7 @@ export default function register(pi) {
 		async handler(_args, ctx) {
 			const s = await worker.call({ operation: "status" });
 			ctx.ui.notify(
-				`pi-compact: ${s.model} model, ${s.token_limit} token budget, ${s.compactions} compactions, ${s.pinned_nodes} pins`,
+				`pi-compact: ${s.model} model, ${s.tokenizer}, ${s.token_limit} token budget, ${s.compactions} compactions, ${s.pinned_nodes} pins`,
 				"info",
 			);
 		},

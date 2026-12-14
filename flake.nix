@@ -30,6 +30,7 @@
                 ./index.js
               ];
             };
+            cargoLock.outputHashes."toks-0.4.0" = "sha256-a+AmQ+RlZm6zNtXnjhLBkIiTeH4SZfVM2Cc2iTzpfYA=";
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = with pkgs; [
               cargo

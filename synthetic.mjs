@@ -8,6 +8,7 @@ const worker = spawn("target/release/pi-compact", [], {
 	env: { PI_COMPACT_MODEL: "", PI_COMPACT_RANKER: train ? "train" : process.argv[3] ?? "mlp" },
 	stdio: ["pipe", "pipe", "inherit"],
 });
+
 const replies = createInterface({ input: worker.stdout })[Symbol.asyncIterator]();
 let seed = train ? 317 : 59071;
 function random(n) {
@@ -62,6 +63,41 @@ try {
 			for (const key of need.keys()) retained += Number(seen.has(key));
 			required += need.size;
 		}
+	}
+	if (!train) {
+		let id = 1000;
+		let memory;
+		async function advance(...events) {
+			const entries = memory ? [{ memory }, ...events] : events;
+			worker.stdin.write(JSON.stringify({ id: ++id, request: { operation: "digest", entries, token_cap: 4096 } }) + "\n");
+			const reply = JSON.parse((await replies.next()).value);
+			assert.equal(reply.id, id);
+			assert(reply.ok && reply.value.tokens <= 4096);
+			memory = reply.value.memory;
+			return reply.value.summary;
+		}
+		for (let round = 0; round < 40; round++) {
+			const path = "src/" + topics[random(topics.length)] + ".rs";
+			const call = (name, args) => ({ message: { role: "assistant", content: [{ type: "toolCall", id: name + round, name, arguments: args }] } });
+			const finish = (name, isError, outcome) => ({ id: name + "-result-" + round, outcome, message: { role: "toolResult", toolName: name, toolCallId: name + round, isError } });
+			const command = "cargo test module_" + (round % 3);
+			await advance(call("bash", { command }), finish("bash", false), call("edit", { path }));
+			const branch = structuredClone(memory);
+			await advance(finish("edit", true));
+			assert.equal(memory.checks.at(-1).stale, false);
+			memory = branch;
+			await advance(finish("edit", false, { path, changed: false }));
+			assert.equal(memory.checks.at(-1).stale, false);
+			memory = branch;
+			const revision = "rev_" + round;
+			const summary = await advance(finish("edit", false, { path, revision, changed: true }));
+			assert.equal(memory.checks.at(-1).stale, true);
+			assert.equal(memory.facts.files.at(-1).revision, revision);
+			assert(summary.includes("@edit-result-" + round));
+			await advance(call("read", { path }), finish("read", false, {path, revision}));
+			assert.equal(memory.facts.files.at(-1).source, "edit-result-" + round);
+		}
+		console.log("40 forked scenarios, 200 checkpoint transitions passed");
 	}
 } finally {
 	worker.stdin.end();

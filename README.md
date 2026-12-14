@@ -28,6 +28,29 @@ scripts, run `npm run build` in the installed package directory, then reload Pi.
 Runs automatically on threshold/overflow compaction. Use `/compact-status` to
 check how many instant compactions have been handled in the current session.
 
+## State tracking and tokenization
+
+The worker correlates direct tool calls with their results, including calls
+split across compactions. It keeps up to 64 pending calls, 50 recent file
+facts and eight check outcomes. A revision or source ID in the digest refers
+to a recorded observation. A later observed mutation marks earlier checks
+stale. This is deliberately conservative: a check's exit status does not prove
+coverage. Unobserved shell changes and incomplete codemode arguments can be
+missed. Repeated evidence gets a lower priority unless it adds a numeric ID.
+
+On Linux x86-64 and arm64, the worker can use Matterstate's pinned Rust
+`toks` encoder. Cargo needs GitHub access for the dependency on first build.
+The encoder loads in the background from `~/.cache/pi-compact/o200k.json`
+or `PI_COMPACT_TOKENIZER`. Only the file matching the pinned SHA-256 is
+accepted. The plugin never downloads it automatically. Until the encoder
+is ready, or if the file is absent or invalid, it uses embedded tiktoken-rs.
+Run `/compact-status` to check the backend. To install the optional tokenizer:
+
+```sh
+mkdir -p ~/.cache/pi-compact
+curl -fL https://huggingface.co/openai/gpt-oss-20b/resolve/6cee5e81ee83917806bbde320786a8fb61efebee/tokenizer.json -o ~/.cache/pi-compact/o200k.json
+```
+
 ## Ranking and replay
 
 With Pi context settings, the summary target starts at 2,000 tokens and grows
