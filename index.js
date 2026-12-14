@@ -45,8 +45,9 @@ class CompactWorker {
 		child.on("error", fail);
 		child.stdin.on("error", fail);
 		child.stderr.resume();
-		child.stdout.on("data", (/** @type {Buffer} */ chunk) => {
-			this.#buf += chunk.toString("utf8");
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", (/** @type {string} */ chunk) => {
+			this.#buf += chunk;
 			let nl = this.#buf.indexOf("\n");
 			while (nl !== -1) {
 				const line = this.#buf.slice(0, nl);
@@ -54,9 +55,11 @@ class CompactWorker {
 				nl = this.#buf.indexOf("\n");
 				if (!line) continue;
 				const parsed = JSON.parse(line);
-				const entry = this.#pending.get(parsed.id);
+				// Rust processes requests in order and uses ID zero on decode errors.
+				const id = parsed.id === 0 ? this.#pending.keys().next().value : parsed.id;
+				const entry = this.#pending.get(id);
 				if (entry) {
-					this.#pending.delete(parsed.id);
+					this.#pending.delete(id);
 					if (this.#pending.size === 0) this.#set_active(false);
 					if (parsed.ok) entry.accept(parsed.value);
 					else entry.reject(new Error(parsed.error ?? "pi-compact error"));
@@ -74,6 +77,10 @@ class CompactWorker {
 	call(request) {
 		const id = this.#next_id++;
 		const line = `${JSON.stringify({ id, request })}\n`;
+		// Rust's 32 MiB frame limit includes the newline.
+		if (Buffer.byteLength(line) > 32 * 1024 * 1024) {
+			return Promise.reject(new RangeError("pi-compact request exceeds 32 MiB"));
+		}
 		const child = this.#ensure();
 		return new Promise((accept, reject) => {
 			this.#pending.set(id, { accept, reject });
@@ -131,7 +138,13 @@ export default function register(pi) {
 	});
 	pi.on("context", async (event) => {
 		if (event.messages.length <= 8) return;
-		const res = await worker.call({ operation: "prune", messages: event.messages });
+		let res;
+		try {
+			res = await worker.call({ operation: "prune", messages: event.messages });
+		} catch (error) {
+			if (error instanceof RangeError) return;
+			throw error;
+		}
 		if (res.changed) return { messages: res.messages };
 	});
 
@@ -141,21 +154,33 @@ export default function register(pi) {
 
 	pi.on("session_before_compact", async (event) => {
 		if (event.reason === "manual" && event.customInstructions) return;
-		// Pre-trim huge toolResult bodies before IPC so megabytes of old reads never cross stdio.
-		const slim = event.branchEntries.map((e) => {
-			if (e?.message?.role === "toolResult" && Array.isArray(e.message.content)) {
-				const t = e.message.content.find((/** @type {any} */ b) => b?.type === "text" && typeof b.text === "string");
-				if (t && t.text.length > 320) {
-					return { ...e, message: { ...e.message, content: [{ type: "text", text: t.text.slice(0, 320) }] } };
+		const entries = [];
+		for (const entry of event.branchEntries) {
+			if (entry.id === event.preparation.firstKeptEntryId) break;
+			if (entry.type === "compaction") {
+				entries.push({ type: entry.type, summary: entry.summary });
+				continue;
+			}
+			// Keep positions for recency scoring, not tool details, images or signatures.
+			const { role, content, toolName, isError } = entry.message ?? {};
+			const blocks = [];
+			for (const block of Array.isArray(content) ? content : []) {
+				if (block.type === "text" && typeof block.text === "string") {
+					let text = block.text;
+					if (role === "toolResult" && text.length > 320) {
+						// Never split a surrogate pair at the clipping boundary.
+						text = text.slice(0, 320).replace(/[\uD800-\uDBFF]$/, "");
+					}
+					blocks.push({ type: "text", text });
+					if (role === "toolResult" && block.text.length > 320) break;
+				} else if (role === "assistant" && block.type === "toolCall") {
+					const { path, patch, command, query, code } = block.arguments ?? {};
+					blocks.push({ type: block.type, name: block.name, arguments: { path, patch, command, query, code } });
 				}
 			}
-			return e;
-		});
-		const res = await worker.call({
-			operation: "digest",
-			entries: slim,
-			stop_before_id: event.preparation.firstKeptEntryId,
-		});
+			entries.push({ message: { role, toolName, isError, content: typeof content === "string" ? content : blocks } });
+		}
+		const res = await worker.call({ operation: "digest", entries });
 		return {
 			compaction: {
 				summary: res.summary,
