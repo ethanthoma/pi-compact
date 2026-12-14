@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
-const approved = "b95b18cb6c6b703d29d54bc197c22277670e9a868e49cb261dbd27d31c09e998";
+const approved = "8509a1a66a0d08d0c82a4f56a96fcfd60ab2f77d6f6885f8f71ae5be3774ad4b";
 assert.equal(createHash("sha256").update(readFileSync("public.bin")).digest("hex"), approved, "Unapproved model");
 const expected = ["public.bin", "Cargo.lock", "Cargo.toml", "LICENSE-APACHE", "LICENSE-MIT", "README.md", "index.js", "package.json", "src/facts.rs", "src/main.rs"].sort();
 const [pack] = JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], { encoding: "utf8" }));

@@ -35,14 +35,22 @@ jobs:
       - name: Check and test
         run: |
           npm run check && npm test
+          cargo test --locked --release
+          npm run build
+          node synthetic.mjs test
           node verify-release.mjs
           git diff --exit-code
           git log --format= --name-only --no-renames --diff-filter=ACM v0.2.1..HEAD > "$RUNNER_TEMP/paths"
-          if grep -vFx 'public.bin' "$RUNNER_TEMP/paths" | grep -Ei '\.(bin|safetensors|jsonl|pt|npz|gguf)$'; then exit 1; fi
+          if grep -vFx -e 'public.bin' -e 'retrieval.bin' "$RUNNER_TEMP/paths" | grep -Ei '\.(bin|safetensors|jsonl|pt|npz|gguf)$'; then exit 1; fi
           for commit in $(git rev-list v0.2.1..HEAD); do
-            if git cat-file -e "$commit:public.bin" 2>/dev/null; then
-              test "$(git rev-parse "$commit:public.bin")" = "$(git rev-parse HEAD:public.bin)"
-            fi
+            for model in public.bin retrieval.bin; do
+              if git cat-file -e "$commit:$model" 2>/dev/null; then
+                case "$(git rev-parse "$commit:$model")" in
+                  9220476c2d31439b465f24fb0636541fd3e8d7a0|357b6cf50250eb02ce7d1b94d45f0692d4f39eef|8dfa669f083995cee5cbca44eb797edff502383a|abaf1dbde06a9bd351bbe1630b06e41431aadf2b) ;;
+                  *) exit 1 ;;
+                esac
+              fi
+            done
           done
       - name: Publish with npm trusted publishing
         run: npm publish --provenance

@@ -6,6 +6,7 @@
 !Cargo.toml
 !Cargo.lock
 !package.json
+!GUIDE.md
 !README.md
 !LICENSE-MIT
 !LICENSE-APACHE

@@ -25,6 +25,8 @@ struct Check {
     #[serde(default)]
     source: String,
     #[serde(default)]
+    inputs: Vec<facts::Observation>,
+    #[serde(default)]
     generation: u64,
 }
 
@@ -228,6 +230,9 @@ enum Request {
     RestorePin {
         node: TreeNode,
     },
+    ScorePrefix {
+        text: String,
+    },
     TickTurn,
     Status,
 }
@@ -241,238 +246,51 @@ struct TreeNode {
     done: bool,
 }
 
-const MODEL_BYTES: usize = 13_540;
+const MODEL_BYTES: usize = 1_252;
 const PUBLIC_MODEL: &[u8; MODEL_BYTES + 40] = include_bytes!("../public.bin");
-static PERSONAL: std::sync::OnceLock<[u8; MODEL_BYTES]> = std::sync::OnceLock::new();
-fn weights() -> &'static [u8] {
-    PERSONAL
-        .get()
-        .map_or(&PUBLIC_MODEL[40..], |model| model.as_slice())
-}
-
-fn decode_model(bytes: &[u8]) -> io::Result<[u8; MODEL_BYTES]> {
+fn validate_model(bytes: &[u8]) -> io::Result<()> {
     use sha2::{Digest, Sha256};
-    if bytes.len() != MODEL_BYTES + 40
-        || &bytes[..8] != b"PICMP001"
+    if bytes.len() != PUBLIC_MODEL.len()
+        || !bytes.starts_with(b"PICMP002")
         || Sha256::digest(&bytes[40..])[..] != bytes[8..40]
     {
         return Err(io::Error::other(
             "Invalid pi-compact model header, size or SHA-256",
         ));
     }
-    let mut model = [0; MODEL_BYTES];
-    model.copy_from_slice(&bytes[40..]);
-    for word in model[..BI_OFFSET].as_chunks::<4>().0 {
+    for word in bytes[40..].as_chunks::<4>().0 {
         let value = f32::from_le_bytes(*word);
         if !value.is_finite() || value.abs() > 1e4 {
             return Err(io::Error::other("Invalid model parameter"));
         }
     }
-    Ok(model)
+    Ok(())
 }
-
-fn load_model() -> io::Result<bool> {
-    let explicit = std::env::var_os("PI_COMPACT_MODEL");
-    let path = match explicit.as_ref() {
-        Some(name) if name.is_empty() => return Ok(false),
-        Some(name) => std::path::PathBuf::from(name),
-        None => {
-            let Some(home) = std::env::var_os("HOME") else {
-                return Ok(false);
-            };
-            std::path::PathBuf::from(home).join(".local/share/pi-compact/models/personal.bin")
-        }
-    };
-    let file = match std::fs::File::open(path) {
-        Err(e) if explicit.is_none() && e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        result => result?,
-    };
-    let mut bytes = Vec::new();
-    file.take((MODEL_BYTES + 41) as u64)
-        .read_to_end(&mut bytes)?;
-    let model = decode_model(&bytes)?;
-    PERSONAL
-        .set(model)
-        .map_err(|_| io::Error::other("Model already initialized"))?;
-    Ok(true)
-}
-const BI_IN: usize = 512;
-const BI_EMB: usize = 24;
-const BI_OFFSET: usize = 1_252;
 
 fn read_f32(offset: usize) -> f32 {
+    let weights = &PUBLIC_MODEL[40..];
     f32::from_le_bytes([
-        weights()[offset],
-        weights()[offset + 1],
-        weights()[offset + 2],
-        weights()[offset + 3],
+        weights[offset],
+        weights[offset + 1],
+        weights[offset + 2],
+        weights[offset + 3],
     ])
 }
 
-struct Models;
-
-impl Models {
-    fn score_mlp(&self, x: &[f32; 11]) -> f32 {
-        let mut out = read_f32(1_248);
-        for h in 0..24 {
-            let mut acc = read_f32(1_056 + h * 4);
-            let row_off = h * 11 * 4;
-            for (i, &v) in x.iter().enumerate() {
-                acc += read_f32(row_off + i * 4) * v;
-            }
-            if acc > 0.0 {
-                out += read_f32(1_152 + h * 4) * acc;
-            }
+fn score_mlp(x: &[f32; 11]) -> f32 {
+    let mut out = read_f32(1_248);
+    for h in 0..24 {
+        let mut acc = read_f32(1_056 + h * 4);
+        let row_off = h * 11 * 4;
+        for (i, &v) in x.iter().enumerate() {
+            acc += read_f32(row_off + i * 4) * v;
         }
-        out
-    }
-
-    #[inline]
-    fn encode_semantic(&self, text: &str) -> [f32; BI_EMB] {
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
-            // SAFETY: AVX2 and FMA support verified at runtime above.
-            return unsafe { encode_semantic_avx2(text.as_bytes()) };
+        if acc > 0.0 {
+            out += read_f32(1_152 + h * 4) * acc;
         }
-        encode_semantic_scalar(text.as_bytes())
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn encode_semantic_avx2(bytes: &[u8]) -> [f32; BI_EMB] {
-    use std::arch::x86_64::{
-        _mm_loadl_epi64, _mm256_add_ps, _mm256_cvtepi8_epi32, _mm256_cvtepi32_ps, _mm256_fmadd_ps,
-        _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps,
-    };
-    let mut v0 = _mm256_setzero_ps();
-    let mut v1 = _mm256_setzero_ps();
-    let mut v2 = _mm256_setzero_ps();
-    let half = _mm256_set1_ps(0.5);
-    let base_ptr = weights().as_ptr().wrapping_add(BI_OFFSET);
-
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && !is_word_byte(bytes[i]) {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && is_word_byte(bytes[i]) {
-            i += 1;
-        }
-        let word = &bytes[start..i];
-        if word.len() < 3 {
-            continue;
-        }
-        let b0 = (fnv1a_lower(word) as usize) & (BI_IN - 1);
-        let p0 = base_ptr.wrapping_add(b0 * BI_EMB);
-        // SAFETY: b0 < 512, BI_OFFSET + 512 * 24 == weights().len(), each load reads 8 bytes in bounds.
-        let r0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(p0.cast()) }));
-        let r1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe {
-            _mm_loadl_epi64(p0.wrapping_add(8).cast())
-        }));
-        let r2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe {
-            _mm_loadl_epi64(p0.wrapping_add(16).cast())
-        }));
-        v0 = _mm256_add_ps(v0, r0);
-        v1 = _mm256_add_ps(v1, r1);
-        v2 = _mm256_add_ps(v2, r2);
-
-        let max_g = word.len().min(12);
-        if max_g >= 3 {
-            for g in 0..=max_g - 3 {
-                let bg = (fnv1a_lower(&word[g..g + 3]) as usize) & (BI_IN - 1);
-                let pg = base_ptr.wrapping_add(bg * BI_EMB);
-                let g0 =
-                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(pg.cast()) }));
-                let g1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe {
-                    _mm_loadl_epi64(pg.wrapping_add(8).cast())
-                }));
-                let g2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe {
-                    _mm_loadl_epi64(pg.wrapping_add(16).cast())
-                }));
-                v0 = _mm256_fmadd_ps(half, g0, v0);
-                v1 = _mm256_fmadd_ps(half, g1, v1);
-                v2 = _mm256_fmadd_ps(half, g2, v2);
-            }
-        }
-    }
-    let mut out = [0.0_f32; BI_EMB];
-    let mut sq = [0.0_f32; BI_EMB];
-    // SAFETY: out and sq have 24 f32 elements (3 x 8 lanes).
-    unsafe {
-        _mm256_storeu_ps(sq.as_mut_ptr(), _mm256_mul_ps(v0, v0));
-        _mm256_storeu_ps(sq.as_mut_ptr().add(8), _mm256_mul_ps(v1, v1));
-        _mm256_storeu_ps(sq.as_mut_ptr().add(16), _mm256_mul_ps(v2, v2));
-    }
-    let inv = _mm256_set1_ps(1.0 / sq.iter().sum::<f32>().sqrt().max(1e-6));
-    unsafe {
-        _mm256_storeu_ps(out.as_mut_ptr(), _mm256_mul_ps(v0, inv));
-        _mm256_storeu_ps(out.as_mut_ptr().add(8), _mm256_mul_ps(v1, inv));
-        _mm256_storeu_ps(out.as_mut_ptr().add(16), _mm256_mul_ps(v2, inv));
     }
     out
 }
-
-fn encode_semantic_scalar(bytes: &[u8]) -> [f32; BI_EMB] {
-    let mut out = [0.0_f32; BI_EMB];
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && !is_word_byte(bytes[i]) {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && is_word_byte(bytes[i]) {
-            i += 1;
-        }
-        let word = &bytes[start..i];
-        if word.len() < 3 {
-            continue;
-        }
-        let b0 = (fnv1a_lower(word) as usize) & (BI_IN - 1);
-        let row0 = &weights()[BI_OFFSET + b0 * BI_EMB..BI_OFFSET + (b0 + 1) * BI_EMB];
-        for (slot, &q) in out.iter_mut().zip(row0.iter()) {
-            *slot += f32::from(q as i8);
-        }
-        let max_g = word.len().min(12);
-        if max_g >= 3 {
-            for g in 0..=max_g - 3 {
-                let bg = (fnv1a_lower(&word[g..g + 3]) as usize) & (BI_IN - 1);
-                let rowg = &weights()[BI_OFFSET + bg * BI_EMB..BI_OFFSET + (bg + 1) * BI_EMB];
-                for (slot, &q) in out.iter_mut().zip(rowg.iter()) {
-                    *slot += 0.5 * f32::from(q as i8);
-                }
-            }
-        }
-    }
-    let inv = 1.0 / out.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
-    for v in &mut out {
-        *v *= inv;
-    }
-    out
-}
-
-#[inline]
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-#[inline]
-fn fnv1a_lower(bytes: &[u8]) -> u32 {
-    let mut h: u32 = 2_166_136_261;
-    for &b in bytes {
-        h ^= u32::from(b.to_ascii_lowercase());
-        h = h.wrapping_mul(16_777_619);
-    }
-    h
-}
-
-#[inline]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
-}
-
 fn terms(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-')))
         .filter(|s| s.len() >= 4)
@@ -579,9 +397,7 @@ fn frecency_score(node: &TreeNode, current_turn: u64) -> f64 {
 struct State {
     #[cfg(feature = "evaluation")]
     samples: Vec<([f32; 11], String)>,
-    personal: bool,
     token_limit: usize,
-    models: Models,
     tree: HashMap<String, TreeNode>,
     turn: u64,
     compactions: u64,
@@ -593,9 +409,7 @@ impl State {
         Ok(Self {
             #[cfg(feature = "evaluation")]
             samples: Vec::new(),
-            personal: false,
             token_limit: DEFAULT_BUDGET,
-            models: Models,
             tree: HashMap::new(),
             turn: 0,
             compactions: 0,
@@ -900,10 +714,7 @@ impl State {
         let paths = modified_files.join(" ").to_ascii_lowercase();
         let file_tokens = terms(&paths).collect();
         let mode = std::env::var("PI_COMPACT_RANKER").unwrap_or_default();
-        let use_model = !matches!(mode.as_str(), "rules" | "encoder" | "train");
-        let use_encoder = matches!(mode.as_str(), "encoder" | "both");
-        let goal_emb =
-            (use_encoder && !goal_text.is_empty()).then(|| self.models.encode_semantic(&goal_text));
+        let use_model = !matches!(mode.as_str(), "rules" | "train");
         let total = entry_count.max(1) as f32;
 
         let mut scored: Vec<(usize, &'static str, String, f32)> = raw_chunks
@@ -933,30 +744,17 @@ impl State {
                     self.samples.push((feats, text.clone()));
                 }
                 let mlp = if use_model {
-                    let prediction = self.models.score_mlp(&feats);
-                    if self.personal {
-                        prediction
-                    } else {
-                        prediction.clamp(-1.0, 1.0) * 0.15
-                    }
+                    score_mlp(&feats).clamp(-1.0, 1.0) * 0.15
                 } else {
                     0.0
                 };
-                let semantic = goal_emb.as_ref().map_or(0.0, |goal| {
-                    dot(goal, &self.models.encode_semantic(&text)).max(0.0)
-                });
                 let code_terms = terms(&text)
                     .filter(|term| {
                         term.contains(['/', '_', '.']) || term.bytes().any(|b| b.is_ascii_digit())
                     })
                     .take(8)
                     .count();
-                let score = r
-                    + 0.35 * feats[6]
-                    + 0.25 * feats[7]
-                    + 0.05 * code_terms as f32
-                    + mlp
-                    + semantic * 0.65;
+                let score = r + 0.35 * feats[6] + 0.25 * feats[7] + 0.05 * code_terms as f32 + mlp;
                 (idx, kind, text, score)
             })
             .collect();
@@ -1005,16 +803,16 @@ impl State {
         section(&mut out, "User Goals & Requests", &goals, 700);
         let older: Vec<_> = constraints
             .iter()
-            .filter(|c| !goals.contains(c))
+            .filter(|c| !out.contains(c.as_str()))
             .cloned()
             .collect();
+        section(&mut out, "Earlier user constraints", &older, 500);
         section(
             &mut out,
             "Recent errors (resolution unknown)",
             &failures,
             300,
         );
-        section(&mut out, "Earlier user constraints", &older, 300);
         section(&mut out, "Pinned Context Tree", &sections, 650);
         section(&mut out, "Last check outcomes", &observations, 400);
         let changed: Vec<_> = modified_files.iter().map(|p| facts.describe(p)).collect();
@@ -1047,24 +845,7 @@ impl State {
         );
         self.compactions += 1;
         // Check the rendered string as BPE merges can cross section boundaries.
-        if token_count(&out) > budget {
-            let bpe = tiktoken_rs::o200k_base_singleton();
-            let ids = bpe.encode_ordinary(&out);
-            let mut end = budget.min(ids.len());
-            loop {
-                if let Ok(prefix) = bpe.decode(&ids[..end])
-                    && token_count(&prefix) <= budget
-                {
-                    out = prefix;
-                    break;
-                }
-                if end == 0 {
-                    out.clear();
-                    break;
-                }
-                end = end.saturating_sub(4);
-            }
-        }
+        out = score_prefix(out, budget);
         (
             out,
             Memory {
@@ -1168,11 +949,15 @@ impl State {
                 self.turn += 1;
                 json!({ "turn": self.turn })
             }
+            Request::ScorePrefix { text } => {
+                let prefix = score_prefix(text, DEFAULT_BUDGET);
+                json!({"tokens":token_count(&prefix),"prefix":prefix})
+            }
             Request::Status => json!({
                 "compactions": self.compactions,
                 "chars_pruned": self.chars_pruned,
                 "tokenizer":tokenizer_name(),
-                "model": if self.personal { "personal" } else { "bundled" },
+                "model": if std::env::var("PI_COMPACT_RANKER").as_deref() == Ok("rules") { "rules" } else { "bundled" },
                 "token_limit":self.token_limit,
                 "pinned_nodes": self.tree.len(),
             }),
@@ -1180,15 +965,32 @@ impl State {
     }
 }
 
+fn score_prefix(mut text: String, budget: usize) -> String {
+    if token_count(&text) <= budget {
+        return text;
+    }
+    let bpe = tiktoken_rs::o200k_base_singleton();
+    let ids = bpe.encode_ordinary(&text);
+    text.clear();
+    let mut end = budget.min(ids.len());
+    while end > 0 {
+        if let Ok(prefix) = bpe.decode(&ids[..end])
+            && token_count(&prefix) <= budget
+        {
+            return prefix;
+        }
+        end = end.saturating_sub(1);
+    }
+    text
+}
 fn serve() -> io::Result<()> {
     let mut state = State::new()?;
-    decode_model(PUBLIC_MODEL)?;
+    validate_model(PUBLIC_MODEL)?;
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     fast::start();
-    state.personal = load_model()?;
     let mut reader = BufReader::new(io::stdin().lock());
     let mut stdout = io::stdout().lock();
     let mut line = Vec::new();
@@ -1226,6 +1028,37 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_check_edges_survive_checkpoint() -> io::Result<()> {
+        let mut state = State::new()?;
+        let (_,memory)=state.digest(&[
+            json!({"message":{"role":"assistant","content":[{"type":"toolCall","id":"1","name":"edit","arguments":{"path":"test.py"}}]}}),
+            json!({"id":"original","message":{"role":"toolResult","toolCallId":"1","toolName":"edit","isError":false}}),
+            json!({"message":{"role":"assistant","content":[{"type":"toolCall","id":"2","name":"bash","arguments":{"command":"pytest test.py"}}]}}),
+            json!({"message":{"role":"toolResult","toolCallId":"2","toolName":"bash","isError":false}}),
+        ],None);
+        let (_, mut restored) = state.digest(&[json!({"memory":memory})], None);
+        restored
+            .facts
+            .change("other.py", None, "unrelated", &mut restored.checks);
+        assert!(
+            !restored
+                .facts
+                .check_summary(&restored.checks[0])
+                .contains("explicit path")
+        );
+        restored
+            .facts
+            .change("test.py", None, "next", &mut restored.checks);
+        assert!(
+            restored
+                .facts
+                .check_summary(&restored.checks[0])
+                .contains("explicit path changed since @original")
+        );
+        Ok(())
+    }
 
     #[test]
     fn checks_become_stale_only_on_confirmed_mutations() -> io::Result<()> {
@@ -1266,7 +1099,7 @@ mod tests {
         assert_eq!(budget(1, 1, 800), 800);
         let mut bad = PUBLIC_MODEL.to_vec();
         bad[100] ^= 1;
-        assert!(decode_model(&bad).is_err());
+        assert!(validate_model(&bad).is_err());
         Ok(())
     }
 

@@ -27,6 +27,12 @@ struct FileFact {
     generation: u64,
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct Observation {
+    path: String,
+    source: String,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub struct Facts {
     generation: u64,
@@ -113,10 +119,19 @@ impl Facts {
             Operation::Check(command) => {
                 checks.retain(|c| c.command != command);
                 checks.push(Check {
-                    command,
                     failed,
                     stale: false,
                     source: clip(source, 128),
+                    inputs: self
+                        .files
+                        .iter()
+                        .filter(|f| command.split_whitespace().any(|arg| arg == f.path))
+                        .map(|f| Observation {
+                            path: f.path.clone(),
+                            source: f.source.clone(),
+                        })
+                        .collect(),
+                    command,
                     generation: self.generation,
                 });
                 checks.drain(..checks.len().saturating_sub(8));
@@ -187,12 +202,21 @@ impl Facts {
         } else {
             "returned without error"
         };
+
         let stale = if check.stale {
             " before later edits"
         } else {
             ""
         };
+        let changed = check.inputs.iter().find(|input| {
+            self.files
+                .iter()
+                .any(|file| file.path == input.path && file.generation > check.generation)
+        });
         let mut line = format!("{status}{stale}: {}", check.command);
+        if let Some(input) = changed {
+            line.push_str(&format!(" (explicit path changed since @{})", input.source));
+        }
         if !check.source.is_empty() {
             line.push_str(&format!(" @{}", check.source));
         }
