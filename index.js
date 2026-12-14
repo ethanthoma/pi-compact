@@ -14,9 +14,22 @@ class CompactWorker {
 	/** @type {import("node:child_process").ChildProcessWithoutNullStreams | null} */
 	#child = null;
 	#next_id = 1;
-	/** @type {Map<number, { accept: (v: any) => void, reject: (e: Error) => void }>} */
+	/** @type {Map<number, { accept: (v: any) => void, reject: (e: Error) => void, timer: ReturnType<typeof setTimeout> }>} */
 	#pending = new Map();
+	/** @type {Map<string, any>} */
+	#pins = new Map();
 	#buf = "";
+
+	/** @param {any[]} branch */
+	restore(branch) {
+		this.close();
+		this.#pins.clear();
+		for (const entry of branch) {
+			if (entry.type === "custom" && entry.customType === "pi-compact-tree" && entry.data?.scope) {
+				this.#pins.set(entry.data.scope, entry.data);
+			}
+		}
+	}
 
 	/** @param {boolean} active */
 	#set_active(active) {
@@ -32,21 +45,22 @@ class CompactWorker {
 	}
 
 	#ensure() {
-		if (this.#child && !this.#child.killed && this.#child.exitCode === null) return this.#child;
+		if (this.#child) return this.#child;
 		const child = spawn(binary, [], { stdio: ["pipe", "pipe", "pipe"] });
 		this.#child = child;
 		this.#buf = "";
 		this.#set_active(false);
 		const fail = (/** @type {Error} */ err) => {
-			if (this.#child === child) this.#child = null;
-			for (const e of this.#pending.values()) e.reject(err);
-			this.#pending.clear();
+			if (this.#child === child) this.close(err);
 		};
-		child.on("error", fail);
+		child.on("error", (/** @type {NodeJS.ErrnoException} */ err) => fail(err.code === "ENOENT"
+			? new Error("pi-compact binary missing. Run npm run build in the package directory or set PI_COMPACT_BIN.") : err));
+		child.stdout.on("error", fail);
 		child.stdin.on("error", fail);
 		child.stderr.resume();
 		child.stdout.setEncoding("utf8");
 		child.stdout.on("data", (/** @type {string} */ chunk) => {
+			if (this.#child !== child) return;
 			this.#buf += chunk;
 			let nl = this.#buf.indexOf("\n");
 			while (nl !== -1) {
@@ -54,16 +68,24 @@ class CompactWorker {
 				this.#buf = this.#buf.slice(nl + 1);
 				nl = this.#buf.indexOf("\n");
 				if (!line) continue;
-				const parsed = JSON.parse(line);
+				let parsed;
+				try {
+					parsed = JSON.parse(line);
+				} catch {
+					return fail(new Error("Invalid pi-compact response"));
+				}
+				if (typeof parsed?.ok !== "boolean") return fail(new Error("Invalid pi-compact envelope"));
 				// Rust processes requests in order and uses ID zero on decode errors.
 				const id = parsed.id === 0 ? this.#pending.keys().next().value : parsed.id;
 				const entry = this.#pending.get(id);
-				if (entry) {
-					this.#pending.delete(id);
-					if (this.#pending.size === 0) this.#set_active(false);
-					if (parsed.ok) entry.accept(parsed.value);
-					else entry.reject(new Error(parsed.error ?? "pi-compact error"));
-				}
+				if (!entry) return fail(new Error("Unexpected pi-compact response ID"));
+				clearTimeout(entry.timer);
+				this.#pending.delete(id);
+				if (this.#pending.size === 0) this.#set_active(false);
+				if (parsed.ok) {
+					if (parsed.value?.kind === "pinned") this.#pins.set(parsed.value.node.scope, parsed.value.node);
+					entry.accept(parsed.value);
+				} else entry.reject(new Error(parsed.error ?? "pi-compact error"));
 			}
 		});
 		child.on("close", (code) => fail(new Error(`pi-compact exited ${code}`)));
@@ -75,26 +97,43 @@ class CompactWorker {
 	 * @returns {Promise<any>}
 	 */
 	call(request) {
+		const fresh = !this.#child;
+		const child = this.#ensure();
+		// The worker processes frames in order. Replay only the latest pin per scope.
+		if (fresh && this.#pins.size) {
+			const restored = Array.from(this.#pins.values(), node => this.#send(child, { operation: "restore_pin", node }));
+			return Promise.all([...restored, this.#send(child, request)]).then(results => results.at(-1));
+		}
+		return this.#send(child, request);
+	}
+
+	/** @param {import("node:child_process").ChildProcessWithoutNullStreams} child @param {object} request @returns {Promise<any>} */
+	#send(child, request) {
 		const id = this.#next_id++;
-		const line = `${JSON.stringify({ id, request })}\n`;
+		const line = JSON.stringify({ id, request }) + "\n";
 		// Rust's 32 MiB frame limit includes the newline.
 		if (Buffer.byteLength(line) > 32 * 1024 * 1024) {
 			return Promise.reject(new RangeError("pi-compact request exceeds 32 MiB"));
 		}
-		const child = this.#ensure();
 		return new Promise((accept, reject) => {
-			this.#pending.set(id, { accept, reject });
+			const timer = setTimeout(() => {
+				if (this.#child === child) this.close(new Error("pi-compact worker timed out after 10 seconds"));
+			}, 10_000);
+			this.#pending.set(id, { accept, reject, timer });
 			this.#set_active(true);
 			child.stdin.write(line);
 		});
 	}
 
-	close() {
-		if (!this.#child) return;
-		const c = this.#child;
+	close(error = new Error("pi-compact worker closed")) {
+		const child = this.#child;
 		this.#child = null;
-		c.stdin.end();
-		c.kill();
+		for (const pending of this.#pending.values()) {
+			clearTimeout(pending.timer);
+			pending.reject(error);
+		}
+		this.#pending.clear();
+		child?.kill("SIGKILL");
 	}
 }
 
@@ -131,12 +170,8 @@ export default function register(pi) {
 		},
 	});
 
-	pi.on("session_start", async (_event, ctx) => {
-		for (const entry of ctx.sessionManager.getBranch()) {
-			if (entry?.type === "custom" && entry.customType === "pi-compact-tree" && entry.data?.scope) {
-				await worker.call({ operation: "restore_pin", node: entry.data }).catch(() => {});
-			}
-		}
+	pi.on("session_start", (_event, ctx) => {
+		worker.restore(ctx.sessionManager.getBranch());
 	});
 	pi.on("context", async (event) => {
 		if (event.messages.length <= 8) return;

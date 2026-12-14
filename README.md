@@ -19,6 +19,10 @@ shell side effects. Manual `/compact <instructions>` uses Pi's LLM compaction.
 pi install npm:@ethanthoma/pi-compact
 ```
 
+The npm package compiles its worker binaries locally with Cargo. Install a
+current Rust toolchain and a C compiler first. If your npm policy blocks install
+scripts, run `npm run build` in the installed package directory, then reload Pi.
+
 ## Usage
 
 Runs automatically on threshold/overflow compaction. Use `/compact-status` to

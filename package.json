@@ -1,6 +1,6 @@
 {
 	"name": "@ethanthoma/pi-compact",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"license": "(MIT OR Apache-2.0)",
 	"type": "module",
 	"files": [
@@ -25,7 +25,8 @@
 		"access": "public"
 	},
 	"scripts": {
-		"build": "cargo build --release --locked",
+		"build": "cargo build --release --locked --target-dir target",
+		"postinstall": "npm run build",
 		"check": "node --check index.js",
 		"test": "node --check index.js"
 	},
