@@ -33,6 +33,16 @@ jobs:
           test "$GITHUB_REF_NAME" = "v$(npm pkg get version | tr -d '\"')"
           git merge-base --is-ancestor HEAD origin/main
       - name: Check and test
-        run: npm run check && npm test
+        run: |
+          npm run check && npm test
+          node verify-release.mjs
+          git diff --exit-code
+          git log --format= --name-only --no-renames --diff-filter=ACM v0.2.1..HEAD > "$RUNNER_TEMP/paths"
+          if grep -vFx 'public.bin' "$RUNNER_TEMP/paths" | grep -Ei '\.(bin|safetensors|jsonl|pt|npz|gguf)$'; then exit 1; fi
+          for commit in $(git rev-list v0.2.1..HEAD); do
+            if git cat-file -e "$commit:public.bin" 2>/dev/null; then
+              test "$(git rev-parse "$commit:public.bin")" = "$(git rev-parse HEAD:public.bin)"
+            fi
+          done
       - name: Publish with npm trusted publishing
         run: npm publish --provenance

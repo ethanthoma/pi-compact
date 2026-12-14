@@ -9,9 +9,12 @@
 !README.md
 !LICENSE-MIT
 !LICENSE-APACHE
+!train.py
 !replay.mjs
 !index.js
-!weights.bin
+!public.bin
+!synthetic.mjs
+!verify-release.mjs
 !src/*.rs
 !.github/workflows/*.yml
 /target/

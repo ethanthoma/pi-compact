@@ -26,7 +26,7 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./src
-                ./weights.bin
+                ./public.bin
                 ./index.js
               ];
             };

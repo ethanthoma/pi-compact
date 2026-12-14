@@ -189,7 +189,7 @@ export default function register(pi) {
 		void worker.call({ operation: "tick_turn" }).catch(() => {});
 	});
 
-	pi.on("session_before_compact", async (event) => {
+	pi.on("session_before_compact", async (event, ctx) => {
 		if (event.customInstructions) return;
 		const entries = [];
 		const branch = event.branchEntries;
@@ -218,12 +218,13 @@ export default function register(pi) {
 			for (const block of Array.isArray(content) ? content : []) {
 				if (block.type === "text" && typeof block.text === "string") {
 					let text = block.text;
-					if (role === "toolResult" && text.length > 320) {
-						// Never split a surrogate pair at the clipping boundary.
-						text = text.slice(0, 320).replace(/[\uD800-\uDBFF]$/, "");
+					if (role === "toolResult" && text.length > 640) {
+						const head = text.slice(0, 400).replace(/[\uD800-\uDBFF]$/, "");
+						const tail = text.slice(-240).replace(/^[\uDC00-\uDFFF]/, "");
+						text = head + " … " + tail;
 					}
 					blocks.push({ type: "text", text });
-					if (role === "toolResult" && block.text.length > 320) break;
+					if (role === "toolResult" && block.text.length > 640) break;
 				} else if (role === "assistant" && block.type === "toolCall") {
 					const { path, patch, command, query, code } = block.arguments ?? {};
 					blocks.push({ id: block.id, type: block.type, name: block.name, arguments: { path, patch, command, query, code } });
@@ -235,10 +236,15 @@ export default function register(pi) {
 			const job = toolName === "monitor" && details?.id ? {id:details.id,state:details.state} : undefined;
 			entries.push({job, calls, message: { role, toolCallId:entry.message.toolCallId, toolName, isError, content: typeof content === "string" ? content : blocks } });
 		}
-		const res = await worker.call({ operation: "digest", entries });
+		const settings = event.preparation.settings;
+		const window = ctx?.model?.contextWindow;
+		const available = window && settings ? window - settings.reserveTokens - settings.keepRecentTokens : undefined;
+		if (available !== undefined && available <= 0) return;
+		const token_cap = available === undefined ? undefined : Math.min(24_000, Math.ceil(window / 10), available);
+		const res = await worker.call({ operation: "digest", entries, token_cap });
 		return {
 			compaction: {
-				details: { compact_v2: res.memory },
+				details: { compact_v2: res.memory, tokens: res.tokens, samples: res.samples },
 				summary: res.summary,
 				firstKeptEntryId: event.preparation.firstKeptEntryId,
 				tokensBefore: event.preparation.tokensBefore,
@@ -251,7 +257,7 @@ export default function register(pi) {
 		async handler(_args, ctx) {
 			const s = await worker.call({ operation: "status" });
 			ctx.ui.notify(
-				`pi-compact (Rust) active (${s.compactions} instant compactions, ${(s.chars_pruned / 1000).toFixed(1)}k chars pre-pruned, ${s.pinned_nodes} pinned tree nodes)`,
+				`pi-compact: ${s.model} model, ${s.token_limit} token budget, ${s.compactions} compactions, ${s.pinned_nodes} pins`,
 				"info",
 			);
 		},

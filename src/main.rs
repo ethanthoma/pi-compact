@@ -3,9 +3,74 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 
-const SUMMARY_CHARS_MAX: usize = 20_000;
+const DEFAULT_BUDGET: usize = 5_000;
+const MAX_BUDGET: usize = 24_000;
+
 #[derive(Default, Deserialize, Serialize)]
+struct Check {
+    command: String,
+    failed: bool,
+    stale: bool,
+}
+
+// Observations, not claims that an exit code proves correctness.
+fn record_check(checks: &mut Vec<Check>, command: &str, failed: bool) {
+    if command.len() > 512 {
+        return;
+    }
+    checks.retain(|c| c.command != command);
+    checks.push(Check {
+        command: command.to_owned(),
+        failed,
+        stale: false,
+    });
+    checks.drain(..checks.len().saturating_sub(8));
+}
+
+fn budget(entries: usize, files: usize, cap: usize) -> usize {
+    let target = 2_000 + entries.min(3000) * 8 + files.min(50) * 100;
+    target.min(cap).min(MAX_BUDGET)
+}
+
+fn token_count(text: &str) -> usize {
+    // Scope cached plaintext to one worker. Large rendered summaries aren't reused.
+    thread_local! { static COUNTS: std::cell::RefCell<HashMap<String,usize>>=std::cell::RefCell::new(HashMap::new()); }
+    if text.len() > 1024 {
+        return tiktoken_rs::o200k_base_singleton().count_ordinary(text);
+    }
+    COUNTS.with_borrow_mut(|cache| {
+        if let Some(count) = cache.get(text) {
+            return *count;
+        }
+        if cache.len() >= 2048 {
+            cache.clear();
+        }
+        let count = tiktoken_rs::o200k_base_singleton().count_ordinary(text);
+        cache.insert(text.to_owned(), count);
+        count
+    })
+}
+
+// Keep both ends: commands often end with the flags or path that distinguish them.
+fn excerpt(text: &str, limit: usize) -> String {
+    if text.chars().nth(limit).is_none() {
+        return text.to_owned();
+    }
+    let tail = limit / 3;
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(tail - 1)
+        .map_or(text.len(), |(i, _)| i);
+    format!("{} … {}", clip(text, limit - tail - 3), &text[start..])
+}
+#[derive(Default, Deserialize, Serialize)]
+
 struct Memory {
+    #[serde(default)]
+    failures: Vec<String>,
+    #[serde(default)]
+    checks: Vec<Check>,
     constraints: Vec<String>,
     references: Vec<String>,
     goals: Vec<String>,
@@ -35,7 +100,18 @@ fn changed_paths(args: &Value) -> Vec<String> {
 fn section(out: &mut String, title: &str, items: &[String], limit: usize) {
     let mut used = 0;
     for item in items.iter().rev() {
-        let cost = item.chars().count() + 3;
+        let clipped;
+        let item = if used == 0 && token_count(item) + 3 > limit {
+            let mut n = item.chars().count();
+            while n > 0 && token_count(&clip(item, n)) + 3 > limit {
+                n = n * 3 / 4;
+            }
+            clipped = clip(item, n);
+            &clipped
+        } else {
+            item
+        };
+        let cost = token_count(item) + 3;
         if used + cost > limit {
             continue;
         }
@@ -65,6 +141,7 @@ enum Request {
     },
     Digest {
         entries: Vec<Value>,
+        token_cap: Option<usize>,
         stop_before_id: Option<String>,
     },
     Pin {
@@ -89,17 +166,71 @@ struct TreeNode {
     done: bool,
 }
 
-const WEIGHTS: &[u8; 13_540] = include_bytes!("../weights.bin");
+const MODEL_BYTES: usize = 13_540;
+const PUBLIC_MODEL: &[u8; MODEL_BYTES + 40] = include_bytes!("../public.bin");
+static PERSONAL: std::sync::OnceLock<[u8; MODEL_BYTES]> = std::sync::OnceLock::new();
+fn weights() -> &'static [u8] {
+    PERSONAL
+        .get()
+        .map_or(&PUBLIC_MODEL[40..], |model| model.as_slice())
+}
+
+fn decode_model(bytes: &[u8]) -> io::Result<[u8; MODEL_BYTES]> {
+    use sha2::{Digest, Sha256};
+    if bytes.len() != MODEL_BYTES + 40
+        || &bytes[..8] != b"PICMP001"
+        || Sha256::digest(&bytes[40..])[..] != bytes[8..40]
+    {
+        return Err(io::Error::other(
+            "Invalid pi-compact model header, size or SHA-256",
+        ));
+    }
+    let mut model = [0; MODEL_BYTES];
+    model.copy_from_slice(&bytes[40..]);
+    for word in model[..BI_OFFSET].as_chunks::<4>().0 {
+        let value = f32::from_le_bytes(*word);
+        if !value.is_finite() || value.abs() > 1e4 {
+            return Err(io::Error::other("Invalid model parameter"));
+        }
+    }
+    Ok(model)
+}
+
+fn load_model() -> io::Result<bool> {
+    let explicit = std::env::var_os("PI_COMPACT_MODEL");
+    let path = match explicit.as_ref() {
+        Some(name) if name.is_empty() => return Ok(false),
+        Some(name) => std::path::PathBuf::from(name),
+        None => {
+            let Some(home) = std::env::var_os("HOME") else {
+                return Ok(false);
+            };
+            std::path::PathBuf::from(home).join(".local/share/pi-compact/models/personal.bin")
+        }
+    };
+    let file = match std::fs::File::open(path) {
+        Err(e) if explicit.is_none() && e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    let mut bytes = Vec::new();
+    file.take((MODEL_BYTES + 41) as u64)
+        .read_to_end(&mut bytes)?;
+    let model = decode_model(&bytes)?;
+    PERSONAL
+        .set(model)
+        .map_err(|_| io::Error::other("Model already initialized"))?;
+    Ok(true)
+}
 const BI_IN: usize = 512;
 const BI_EMB: usize = 24;
 const BI_OFFSET: usize = 1_252;
 
 fn read_f32(offset: usize) -> f32 {
     f32::from_le_bytes([
-        WEIGHTS[offset],
-        WEIGHTS[offset + 1],
-        WEIGHTS[offset + 2],
-        WEIGHTS[offset + 3],
+        weights()[offset],
+        weights()[offset + 1],
+        weights()[offset + 2],
+        weights()[offset + 3],
     ])
 }
 
@@ -144,7 +275,7 @@ unsafe fn encode_semantic_avx2(bytes: &[u8]) -> [f32; BI_EMB] {
     let mut v1 = _mm256_setzero_ps();
     let mut v2 = _mm256_setzero_ps();
     let half = _mm256_set1_ps(0.5);
-    let base_ptr = WEIGHTS.as_ptr().wrapping_add(BI_OFFSET);
+    let base_ptr = weights().as_ptr().wrapping_add(BI_OFFSET);
 
     let mut i = 0;
     while i < bytes.len() {
@@ -161,7 +292,7 @@ unsafe fn encode_semantic_avx2(bytes: &[u8]) -> [f32; BI_EMB] {
         }
         let b0 = (fnv1a_lower(word) as usize) & (BI_IN - 1);
         let p0 = base_ptr.wrapping_add(b0 * BI_EMB);
-        // SAFETY: b0 < 512, BI_OFFSET + 512 * 24 == WEIGHTS.len(), each load reads 8 bytes in bounds.
+        // SAFETY: b0 < 512, BI_OFFSET + 512 * 24 == weights().len(), each load reads 8 bytes in bounds.
         let r0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe { _mm_loadl_epi64(p0.cast()) }));
         let r1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(unsafe {
             _mm_loadl_epi64(p0.wrapping_add(8).cast())
@@ -225,7 +356,7 @@ fn encode_semantic_scalar(bytes: &[u8]) -> [f32; BI_EMB] {
             continue;
         }
         let b0 = (fnv1a_lower(word) as usize) & (BI_IN - 1);
-        let row0 = &WEIGHTS[BI_OFFSET + b0 * BI_EMB..BI_OFFSET + (b0 + 1) * BI_EMB];
+        let row0 = &weights()[BI_OFFSET + b0 * BI_EMB..BI_OFFSET + (b0 + 1) * BI_EMB];
         for (slot, &q) in out.iter_mut().zip(row0.iter()) {
             *slot += f32::from(q as i8);
         }
@@ -233,7 +364,7 @@ fn encode_semantic_scalar(bytes: &[u8]) -> [f32; BI_EMB] {
         if max_g >= 3 {
             for g in 0..=max_g - 3 {
                 let bg = (fnv1a_lower(&word[g..g + 3]) as usize) & (BI_IN - 1);
-                let rowg = &WEIGHTS[BI_OFFSET + bg * BI_EMB..BI_OFFSET + (bg + 1) * BI_EMB];
+                let rowg = &weights()[BI_OFFSET + bg * BI_EMB..BI_OFFSET + (bg + 1) * BI_EMB];
                 for (slot, &q) in out.iter_mut().zip(rowg.iter()) {
                     *slot += 0.5 * f32::from(q as i8);
                 }
@@ -267,72 +398,23 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
-/// Register-resident 256-bit Bloom filter: zero heap allocation, 2-cycle lookup.
-#[derive(Default)]
-struct Bloom256([u64; 4]);
-
-impl Bloom256 {
-    #[inline]
-    fn insert(&mut self, h: u32) {
-        self.0[(h & 3) as usize] |= 1_u64 << ((h >> 2) & 63);
-        self.0[((h >> 8) & 3) as usize] |= 1_u64 << ((h >> 10) & 63);
-    }
-
-    #[inline]
-    fn contains(&self, h: u32) -> bool {
-        (self.0[(h & 3) as usize] & (1_u64 << ((h >> 2) & 63))) != 0
-            && (self.0[((h >> 8) & 3) as usize] & (1_u64 << ((h >> 10) & 63))) != 0
-    }
+fn terms(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-')))
+        .filter(|s| s.len() >= 4)
 }
 
-fn tokenize_hashes(text: &str) -> Bloom256 {
-    let mut bloom = Bloom256::default();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && !(is_word_byte(bytes[i]) || matches!(bytes[i], b'.' | b'/' | b'-'))
-        {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && (is_word_byte(bytes[i]) || matches!(bytes[i], b'.' | b'/' | b'-'))
-        {
-            i += 1;
-        }
-        if i - start >= 4 {
-            bloom.insert(fnv1a_lower(&bytes[start..i]));
+fn count_overlap(text: &str, goals: &HashSet<&str>, files: &HashSet<&str>) -> (usize, usize) {
+    let lower = text.to_ascii_lowercase();
+    let mut goal = 0;
+    let mut file = 0;
+    for word in terms(&lower) {
+        goal += usize::from(goals.contains(word));
+        file += usize::from(files.contains(word));
+        if goal >= 5 && file >= 5 {
+            break;
         }
     }
-    bloom
-}
-
-#[inline]
-fn count_overlap(text: &str, goal_hashes: &Bloom256, file_hashes: &Bloom256) -> (usize, usize) {
-    let mut g_ov = 0;
-    let mut f_ov = 0;
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && (g_ov < 5 || f_ov < 5) {
-        while i < bytes.len() && !(is_word_byte(bytes[i]) || matches!(bytes[i], b'.' | b'/' | b'-'))
-        {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && (is_word_byte(bytes[i]) || matches!(bytes[i], b'.' | b'/' | b'-'))
-        {
-            i += 1;
-        }
-        if i - start >= 4 {
-            let h = fnv1a_lower(&bytes[start..i]);
-            if g_ov < 5 && goal_hashes.contains(h) {
-                g_ov += 1;
-            }
-            if f_ov < 5 && file_hashes.contains(h) {
-                f_ov += 1;
-            }
-        }
-    }
-    (g_ov, f_ov)
+    (goal, file)
 }
 
 /// Zero-allocation case-insensitive ASCII keyword check.
@@ -392,6 +474,10 @@ fn frecency_score(node: &TreeNode, current_turn: u64) -> f64 {
 }
 
 struct State {
+    #[cfg(feature = "evaluation")]
+    samples: Vec<([f32; 11], String)>,
+    personal: bool,
+    token_limit: usize,
     models: Models,
     tree: HashMap<String, TreeNode>,
     turn: u64,
@@ -402,6 +488,10 @@ struct State {
 impl State {
     fn new() -> io::Result<Self> {
         Ok(Self {
+            #[cfg(feature = "evaluation")]
+            samples: Vec::new(),
+            personal: false,
+            token_limit: DEFAULT_BUDGET,
             models: Models,
             tree: HashMap::new(),
             turn: 0,
@@ -526,6 +616,8 @@ impl State {
 
     fn digest(&mut self, entries: &[Value], stop_before_id: Option<&str>) -> (String, Memory) {
         let Memory {
+            mut checks,
+            mut failures,
             mut constraints,
             mut references,
             mut goals,
@@ -539,6 +631,7 @@ impl State {
             .and_then(|m| serde_json::from_value(m.clone()).ok())
             .unwrap_or_default();
         last_assistant = clip(&last_assistant, 1200);
+        let mut commands = HashMap::new();
         let mut calls = HashMap::new();
         let mut raw_chunks: Vec<(usize, &'static str, String)> = Vec::new();
         let mut entry_count = 0_usize;
@@ -564,9 +657,10 @@ impl State {
                 jobs.retain(|(key, _)| key != id);
                 jobs.push((clip(id, 36), clip(state, 32)));
             }
+            let prior_files = modified_files.len();
             for call in entry["calls"].as_array().into_iter().flatten() {
                 if call["status"] == "error" {
-                    evidence.push(format!("Child tool reported error: {}", call["name"]));
+                    failures.push(format!("Child tool reported error: {}", call["name"]));
                 } else if call["status"] == "ok"
                     && matches!(call["name"].as_str(), Some("write" | "edit"))
                     && let Some(args) = call["args"]
@@ -574,6 +668,11 @@ impl State {
                         .and_then(|a| serde_json::from_str::<Value>(a).ok())
                 {
                     modified_files.extend(changed_paths(&args));
+                }
+            }
+            if modified_files.len() != prior_files {
+                for check in &mut checks {
+                    check.stale = true;
                 }
             }
             let Some(msg) = entry.get("message") else {
@@ -607,8 +706,8 @@ impl State {
                     .trim()
                     .to_owned();
                 if !text.is_empty() {
-                    last_assistant = clip(&text, 1200);
-                    raw_chunks.push((idx, "decision", clip(&text, 500)));
+                    last_assistant = excerpt(&text, 1200);
+                    raw_chunks.push((idx, "decision", excerpt(&text, 600)));
                 }
                 for b in blocks {
                     if b.get("type").and_then(Value::as_str) != Some("toolCall") {
@@ -629,11 +728,31 @@ impl State {
                     } else if matches!(name, "bash" | "monitor")
                         && let Some(cmd) = args.get("command").and_then(Value::as_str)
                     {
+                        if name == "bash"
+                            && let Some(id) = b["id"].as_str()
+                            && [
+                                "cargo test",
+                                "cargo check",
+                                "cargo clippy",
+                                "npm test",
+                                "pytest",
+                                "nix build",
+                            ]
+                            .iter()
+                            .any(|prefix| {
+                                cmd == *prefix
+                                    || cmd
+                                        .strip_prefix(prefix)
+                                        .is_some_and(|tail| tail.starts_with(' '))
+                            })
+                        {
+                            commands.insert(id, cmd);
+                        }
                         let one_line = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
                         raw_chunks.push((
                             idx,
                             "action",
-                            format!("{name}: {}", clip(&one_line, 120)),
+                            format!("{name}: {}", excerpt(&one_line, 360)),
                         ));
                     } else if matches!(name, "search" | "find")
                         && let Some(q) = args.get("query").and_then(Value::as_str)
@@ -646,7 +765,7 @@ impl State {
                         raw_chunks.push((
                             idx,
                             "action",
-                            format!("codemode: {}", clip(&one_line, 140)),
+                            format!("codemode: {}", excerpt(&one_line, 400)),
                         ));
                     }
                 }
@@ -664,25 +783,33 @@ impl State {
                     && name == tool
                     && msg["isError"] == false
                 {
+                    for check in &mut checks {
+                        check.stale = true;
+                    }
                     modified_files.extend(paths);
                 }
-                if matches!(tool, "bash" | "monitor") && !txt.is_empty() {
-                    evidence.push(format!(
-                        "{tool} {}: {}",
-                        if is_err { "error" } else { "output" },
-                        clip(txt.lines().next().unwrap_or_default(), 180)
-                    ));
+                if tool == "bash"
+                    && let Some(command) = msg["toolCallId"]
+                        .as_str()
+                        .and_then(|id| commands.remove(id))
+                    && let Some(failed) = msg["isError"].as_bool()
+                {
+                    record_check(&mut checks, command, failed);
                 }
                 if is_err && !txt.is_empty() {
-                    let first = txt.lines().next().unwrap_or("").trim();
-                    raw_chunks.push((idx, "error", format!("{tool} error: {}", clip(first, 180))));
+                    failures.push(format!("{tool}: {}", excerpt(&txt, 280)));
+                    raw_chunks.push((
+                        idx,
+                        "error",
+                        format!("{tool} error: {}", excerpt(&txt, 240)),
+                    ));
                 } else if !txt.is_empty() && matches!(tool, "search" | "find" | "bash" | "monitor")
                 {
                     let one_line = txt.split_whitespace().collect::<Vec<_>>().join(" ");
                     raw_chunks.push((
                         idx,
                         "action",
-                        format!("{tool} out: {}", clip(&one_line, 260)),
+                        format!("{tool} out: {}", excerpt(&one_line, 320)),
                     ));
                 }
             }
@@ -699,12 +826,20 @@ impl State {
         references.reverse();
         constraints.drain(..constraints.len().saturating_sub(12));
         goals.drain(..goals.len().saturating_sub(10));
+        failures.dedup();
+        failures.drain(..failures.len().saturating_sub(4));
         jobs.drain(..jobs.len().saturating_sub(16));
         let goal_slice = &goals[goals.len().saturating_sub(4)..];
         let goal_text = goal_slice.join(" ");
-        let goal_tokens = tokenize_hashes(&goal_text);
-        let goal_emb = (!goal_text.is_empty()).then(|| self.models.encode_semantic(&goal_text));
-        let file_tokens = tokenize_hashes(&modified_files.join(" "));
+        let lower_goal = goal_text.to_ascii_lowercase();
+        let goal_tokens = terms(&lower_goal).collect();
+        let paths = modified_files.join(" ").to_ascii_lowercase();
+        let file_tokens = terms(&paths).collect();
+        let mode = std::env::var("PI_COMPACT_RANKER").unwrap_or_default();
+        let use_model = !matches!(mode.as_str(), "rules" | "encoder" | "train");
+        let use_encoder = matches!(mode.as_str(), "encoder" | "both");
+        let goal_emb =
+            (use_encoder && !goal_text.is_empty()).then(|| self.models.encode_semantic(&goal_text));
         let total = entry_count.max(1) as f32;
 
         let mut scored: Vec<(usize, &'static str, String, f32)> = raw_chunks
@@ -729,17 +864,41 @@ impl State {
                     },
                     ((text.len() as f32).ln_1p()) / 6.0,
                 ];
-                let mlp_score = self.models.score_mlp(&feats);
-                let sem = goal_emb
-                    .as_ref()
-                    .map(|g| dot(g, &self.models.encode_semantic(&text)).max(0.0))
-                    .unwrap_or(0.0);
-                (idx, kind, text, mlp_score + sem * 0.65)
+                #[cfg(feature = "evaluation")]
+                if kind != "goal" && mode == "train" {
+                    self.samples.push((feats, text.clone()));
+                }
+                let mlp = if use_model {
+                    let prediction = self.models.score_mlp(&feats);
+                    if self.personal {
+                        prediction
+                    } else {
+                        prediction.clamp(-1.0, 1.0) * 0.15
+                    }
+                } else {
+                    0.0
+                };
+                let semantic = goal_emb.as_ref().map_or(0.0, |goal| {
+                    dot(goal, &self.models.encode_semantic(&text)).max(0.0)
+                });
+                let code_terms = terms(&text)
+                    .filter(|term| {
+                        term.contains(['/', '_', '.']) || term.bytes().any(|b| b.is_ascii_digit())
+                    })
+                    .take(8)
+                    .count();
+                let score = r
+                    + 0.35 * feats[6]
+                    + 0.25 * feats[7]
+                    + 0.05 * code_terms as f32
+                    + mlp
+                    + semantic * 0.65;
+                (idx, kind, text, score)
             })
             .collect();
 
         scored.sort_by(|a, b| b.3.total_cmp(&a.3));
-        let budget = 15_000;
+        let budget = self.token_limit;
         let mut picked = Vec::new();
         let mut seen = HashSet::new();
         let mut used = 0_usize;
@@ -747,7 +906,10 @@ impl State {
             if item.1 == "goal" || !seen.insert(item.2.clone()) {
                 continue;
             }
-            let cost = item.2.chars().count() + 14;
+            if used + 32 >= budget {
+                break;
+            }
+            let cost = token_count(&item.2) + 5;
             if used + cost > budget {
                 continue;
             }
@@ -757,7 +919,7 @@ impl State {
                 break;
             }
         }
-        picked.sort_by_key(|item| item.0);
+        picked.reverse();
 
         let mut sections = Vec::new();
         if !self.tree.is_empty() {
@@ -778,21 +940,43 @@ impl State {
             out.push_str("\n### Latest Assistant State\n");
             out.push_str(&last_assistant);
         }
-        section(&mut out, "User Goals & Requests", &goals, 3300);
+        let observations: Vec<_> = checks
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}{}: {}",
+                    if c.failed {
+                        "reported error"
+                    } else {
+                        "returned without error"
+                    },
+                    if c.stale { " before later edits" } else { "" },
+                    c.command
+                )
+            })
+            .collect();
+        section(&mut out, "User Goals & Requests", &goals, 700);
         let older: Vec<_> = constraints
             .iter()
             .filter(|c| !goals.contains(c))
             .cloned()
             .collect();
-        section(&mut out, "Earlier user constraints", &older, 1300);
-        section(&mut out, "Pinned Context Tree", &sections, 3200);
-        section(&mut out, "Referenced files", &references, 1250);
-        section(&mut out, "Modified Files", &modified_files, 2300);
+        section(
+            &mut out,
+            "Recent errors (resolution unknown)",
+            &failures,
+            300,
+        );
+        section(&mut out, "Earlier user constraints", &older, 300);
+        section(&mut out, "Pinned Context Tree", &sections, 650);
+        section(&mut out, "Last check outcomes", &observations, 400);
+        section(&mut out, "Referenced files", &references, 320);
+        section(&mut out, "Modified Files", &modified_files, 540);
         let statuses: Vec<_> = jobs
             .iter()
             .map(|(id, state)| format!("{id}: {state}"))
             .collect();
-        section(&mut out, "Last observed monitor states", &statuses, 1200);
+        section(&mut out, "Last observed monitor states", &statuses, 240);
         for (_, kind, text, _) in picked {
             evidence.push(format!("[{kind}] {text}"));
         }
@@ -801,7 +985,7 @@ impl State {
         evidence.retain(|e| seen.insert(e.clone()));
         evidence.truncate(80);
         evidence.reverse();
-        let remaining = SUMMARY_CHARS_MAX.saturating_sub(out.chars().count() + 40);
+        let remaining = budget.saturating_sub(token_count(&out) + 16);
         section(
             &mut out,
             "Decisions and tool evidence",
@@ -809,11 +993,31 @@ impl State {
             remaining,
         );
         self.compactions += 1;
-        debug_assert!(out.chars().count() <= SUMMARY_CHARS_MAX);
+        // Check the rendered string as BPE merges can cross section boundaries.
+        if token_count(&out) > budget {
+            let bpe = tiktoken_rs::o200k_base_singleton();
+            let ids = bpe.encode_ordinary(&out);
+            let mut end = budget.min(ids.len());
+            loop {
+                if let Ok(prefix) = bpe.decode(&ids[..end])
+                    && token_count(&prefix) <= budget
+                {
+                    out = prefix;
+                    break;
+                }
+                if end == 0 {
+                    out.clear();
+                    break;
+                }
+                end = end.saturating_sub(4);
+            }
+        }
         (
             out,
             Memory {
                 goals,
+                checks,
+                failures,
                 constraints,
                 references,
                 files: modified_files,
@@ -829,10 +1033,37 @@ impl State {
             Request::Prune { messages } => self.prune(messages),
             Request::Digest {
                 entries,
+                token_cap,
                 stop_before_id,
             } => {
+                let cap = token_cap.unwrap_or(DEFAULT_BUDGET).clamp(1, MAX_BUDGET);
+                self.token_limit = if let Some(limit) = std::env::var("PI_COMPACT_TOKENS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|v| *v > 0)
+                {
+                    limit.min(cap)
+                } else if token_cap.is_some() {
+                    budget(
+                        entries.len(),
+                        entries
+                            .iter()
+                            .filter(|e| {
+                                matches!(e["message"]["toolName"].as_str(), Some("edit" | "write"))
+                            })
+                            .count(),
+                        cap,
+                    )
+                } else {
+                    cap
+                };
                 let (summary, memory) = self.digest(&entries, stop_before_id.as_deref());
-                json!({"summary":summary,"memory":memory})
+                let tokens = token_count(&summary);
+                #[cfg(feature = "evaluation")]
+                if !self.samples.is_empty() {
+                    return json!({"summary":summary,"memory":memory,"tokens":tokens,"samples":std::mem::take(&mut self.samples)});
+                }
+                json!({"summary":summary,"memory":memory,"tokens":tokens})
             }
             Request::Pin { scope, note, done } => {
                 let key = scope.trim().trim_matches('/');
@@ -876,6 +1107,8 @@ impl State {
             Request::Status => json!({
                 "compactions": self.compactions,
                 "chars_pruned": self.chars_pruned,
+                "model": if self.personal { "personal" } else { "bundled" },
+                "token_limit":self.token_limit,
                 "pinned_nodes": self.tree.len(),
             }),
         }
@@ -884,6 +1117,8 @@ impl State {
 
 fn serve() -> io::Result<()> {
     let mut state = State::new()?;
+    decode_model(PUBLIC_MODEL)?;
+    state.personal = load_model()?;
     let mut reader = BufReader::new(io::stdin().lock());
     let mut stdout = io::stdout().lock();
     let mut line = Vec::new();
@@ -923,6 +1158,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checks_become_stale_only_on_confirmed_mutations() -> io::Result<()> {
+        let mut state = State::new()?;
+        let (_,memory)=state.digest(&[
+            json!({"message":{"role":"assistant","content":[{"type":"toolCall","id":"1","name":"bash","arguments":{"command":"cargo test"}}]}}),
+            json!({"message":{"role":"toolResult","toolCallId":"1","toolName":"bash","isError":false}}),
+            json!({"message":{"role":"assistant","content":[{"type":"toolCall","id":"2","name":"edit","arguments":{"path":"test.rs"}}]}}),
+            json!({"message":{"role":"toolResult","toolCallId":"2","toolName":"edit","isError":true}}),
+        ],None);
+        assert!(!memory.checks[0].stale);
+        let (summary,memory)=state.digest(&[
+            json!({"memory":memory}),
+            json!({"message":{"role":"assistant","content":[{"type":"toolCall","id":"3","name":"edit","arguments":{"path":"test.rs"}}]}}),
+            json!({"message":{"role":"toolResult","toolCallId":"3","toolName":"edit","isError":false}}),
+        ],None);
+        assert!(memory.checks[0].stale);
+        assert!(summary.contains("before later edits"));
+        Ok(())
+    }
+
+    #[test]
+    fn check_supersession_and_budget_bounds() {
+        let mut checks = Vec::new();
+        record_check(&mut checks, "cargo test a", true);
+        record_check(&mut checks, "cargo test b", false);
+        record_check(&mut checks, "cargo test a", false);
+        assert_eq!(checks.len(), 2);
+        assert!(!checks[1].failed);
+        assert_eq!(budget(4000, 100, 100_000), MAX_BUDGET);
+        assert_eq!(budget(1, 1, 800), 800);
+        let mut bad = PUBLIC_MODEL.to_vec();
+        bad[100] ^= 1;
+        assert!(decode_model(&bad).is_err());
+    }
+
+    #[test]
+    fn terminal_command_flags_survive() {
+        let cmd = format!("cargo {} --features evaluation", "build ".repeat(100));
+        let clipped = excerpt(&cmd, 80);
+        assert!(clipped.starts_with("cargo"));
+        assert!(clipped.ends_with("--features evaluation"));
+        assert_eq!(clipped.chars().count(), 80);
+    }
+
+    #[test]
+    fn exact_terms_and_token_budget_handle_dense_unicode() -> io::Result<()> {
+        let text = "src/lib.rs error_1001 CODEPATH";
+        let lower = text.to_ascii_lowercase();
+        let words = terms(&lower).collect();
+        assert_eq!(
+            count_overlap("codepath src/lib.rs src/lib.rx", &words, &HashSet::new()),
+            (2, 0)
+        );
+        let mut state = State::new()?;
+        let rows = vec![json!({"message":{"role":"user","content":"🧬".repeat(320)}}); 20];
+        let (digest, _) = state.digest(&rows, None);
+        assert!(token_count(&digest) <= DEFAULT_BUDGET);
+        assert!(digest.contains("🧬"));
+        Ok(())
+    }
+
+    #[test]
     fn incremental_memory_preserves_verified_changes_and_latest_state() -> io::Result<()> {
         let mut state = State::new()?;
         let (first, memory)=state.digest(&[
@@ -946,7 +1242,7 @@ mod tests {
         assert!(summary.contains("verified 99"));
         assert!(summary.contains("keep this constraint"));
         assert_eq!(summary.matches("## Compacted Context").count(), 1);
-        assert!(summary.chars().count() <= SUMMARY_CHARS_MAX);
+        assert!(token_count(&summary) <= DEFAULT_BUDGET);
         Ok(())
     }
 
@@ -965,7 +1261,7 @@ mod tests {
             })
             .collect();
         let (summary, _) = state.digest(&entries, Some("e30"));
-        assert!(summary.len() <= SUMMARY_CHARS_MAX);
+        assert!(token_count(&summary) <= DEFAULT_BUDGET);
         assert!(summary.contains("Compacted Context"));
 
         let hot = TreeNode {
