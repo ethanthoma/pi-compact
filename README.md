@@ -6,10 +6,12 @@
 
 Instant, zero-stall async background compaction for the Pi coding agent.
 
-Pre-computes a bounded structured digest of user goals, modified files, recent
-actions, and latest assistant state after each turn so automatic compaction
-finishes in milliseconds instead of stalling for ~2 minutes. Manual
-`/compact <instructions>` still uses Pi's full LLM compaction.
+Stores structured memory in Pi's compaction details. The next pass processes
+entries from the previous retained boundary, without nesting old summaries.
+The digest reserves space for recent user requests, assistant state, pins,
+confirmed file operations, monitor states, and selected tool evidence. File
+tracking covers successful direct calls and complete codemode arguments, not
+shell side effects. Manual `/compact <instructions>` uses Pi's LLM compaction.
 
 ## Install
 

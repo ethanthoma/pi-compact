@@ -9,6 +9,7 @@
 !README.md
 !LICENSE-MIT
 !LICENSE-APACHE
+!replay.mjs
 !index.js
 !weights.bin
 !src/*.rs

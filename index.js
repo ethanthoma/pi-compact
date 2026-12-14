@@ -112,12 +112,14 @@ export default function register(pi) {
 			type: "object",
 			properties: {
 				scope: { type: "string", minLength: 1, maxLength: 120 },
-				note: { type: "string", minLength: 1, maxLength: 400 },
+				note: { type: "string", minLength: 1, description: "One decision or invariant, up to 400 characters." },
 				done: { type: "boolean" },
 			},
 			required: ["scope", "note"],
 		}),
 		async execute(_id, params) {
+			const length = Array.from(params.note).length;
+			if (length > 400) throw new Error(`Note is ${length} characters. Split it into notes of at most 400 characters.`);
 			const res = await worker.call({ operation: "pin", ...params });
 			pi.appendEntry("pi-compact-tree", res.node);
 			return {
@@ -130,7 +132,7 @@ export default function register(pi) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		for (const entry of ctx.sessionManager.getEntries()) {
+		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry?.type === "custom" && entry.customType === "pi-compact-tree" && entry.data?.scope) {
 				await worker.call({ operation: "restore_pin", node: entry.data }).catch(() => {});
 			}
@@ -153,15 +155,29 @@ export default function register(pi) {
 	});
 
 	pi.on("session_before_compact", async (event) => {
-		if (event.reason === "manual" && event.customInstructions) return;
+		if (event.customInstructions) return;
 		const entries = [];
-		for (const entry of event.branchEntries) {
-			if (entry.id === event.preparation.firstKeptEntryId) break;
+		const branch = event.branchEntries;
+		const boundary = branch.findIndex(e => e.id === event.preparation.firstKeptEntryId);
+		if (boundary < 0) return;
+		const previous = branch.findLast(e => e.type === "compaction");
+		const memory = previous?.details?.compact_v2;
+		const start = memory ? branch.findIndex(e => e.id === previous.firstKeptEntryId) : -1;
+		if (start > boundary) return;
+		if (start >= 0) entries.push({ memory });
+		for (const entry of branch.slice(Math.max(start, 0), boundary)) {
 			if (entry.type === "compaction") {
-				entries.push({ type: entry.type, summary: entry.summary });
+				if (!memory && entry === previous && !entry.summary.includes("## Compacted Context (pi-compact)")) {
+					entries.push({type: entry.type, summary: entry.summary});
+				}
 				continue;
 			}
-			// Keep positions for recency scoring, not tool details, images or signatures.
+			if (entry.type === "custom_message" && entry.customType === "pi-monitor") {
+				for (const item of entry.details?.events ?? []) {
+					entries.push({job: {id:item.id, state:item.completion?.state ?? item.kind}});
+				}
+			}
+			if (!entry.message) continue;
 			const { role, content, toolName, isError } = entry.message ?? {};
 			const blocks = [];
 			for (const block of Array.isArray(content) ? content : []) {
@@ -175,14 +191,19 @@ export default function register(pi) {
 					if (role === "toolResult" && block.text.length > 320) break;
 				} else if (role === "assistant" && block.type === "toolCall") {
 					const { path, patch, command, query, code } = block.arguments ?? {};
-					blocks.push({ type: block.type, name: block.name, arguments: { path, patch, command, query, code } });
+					blocks.push({ id: block.id, type: block.type, name: block.name, arguments: { path, patch, command, query, code } });
 				}
 			}
-			entries.push({ message: { role, toolName, isError, content: typeof content === "string" ? content : blocks } });
+			const details = entry.message.details;
+			const calls = toolName === "codemode" && Array.isArray(details?.calls)
+				? details.calls.filter(c => ["edit", "write"].includes(c.name) || c.status === "error").slice(-100).map(c => ({name:c.name,status:c.status,args:c.args})) : [];
+			const job = toolName === "monitor" && details?.id ? {id:details.id,state:details.state} : undefined;
+			entries.push({job, calls, message: { role, toolCallId:entry.message.toolCallId, toolName, isError, content: typeof content === "string" ? content : blocks } });
 		}
 		const res = await worker.call({ operation: "digest", entries });
 		return {
 			compaction: {
+				details: { compact_v2: res.memory },
 				summary: res.summary,
 				firstKeptEntryId: event.preparation.firstKeptEntryId,
 				tokensBefore: event.preparation.tokensBefore,

@@ -4,7 +4,49 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 
 const SUMMARY_CHARS_MAX: usize = 20_000;
-const PRIOR_SUMMARY_CHARS_MAX: usize = 6_000;
+#[derive(Default, Deserialize, Serialize)]
+struct Memory {
+    constraints: Vec<String>,
+    references: Vec<String>,
+    goals: Vec<String>,
+    files: Vec<String>,
+    latest: String,
+    evidence: Vec<String>,
+    jobs: Vec<(String, String)>,
+}
+
+fn changed_paths(args: &Value) -> Vec<String> {
+    if let Some(path) = args["path"].as_str().filter(|s| !s.is_empty()) {
+        return vec![path.to_owned()];
+    }
+    args["patch"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            ["*** Update File:", "*** Add File:", "*** Delete File:"]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+                .map(|path| path.trim().to_owned())
+        })
+        .collect()
+}
+
+fn section(out: &mut String, title: &str, items: &[String], limit: usize) {
+    let mut used = 0;
+    for item in items.iter().rev() {
+        let cost = item.chars().count() + 3;
+        if used + cost > limit {
+            continue;
+        }
+        if used == 0 {
+            out.push_str(&format!("\n### {title}"));
+        }
+        out.push_str("\n- ");
+        out.push_str(item);
+        used += cost;
+    }
+}
 const OLD_BASH_TRIM_CHARS: usize = 4_000;
 const RECENT_KEEP_MESSAGES: usize = 8;
 const REQUEST_BYTES_MAX: u64 = 32 * 1024 * 1024;
@@ -482,13 +524,23 @@ impl State {
         }
     }
 
-    fn digest(&mut self, entries: &[Value], stop_before_id: Option<&str>) -> String {
-        let mut prior_summary = String::new();
-        let mut goals: Vec<String> = Vec::new();
-        let mut modified_files: Vec<String> = Vec::new();
-        let mut modified_set: HashSet<String> = HashSet::new();
+    fn digest(&mut self, entries: &[Value], stop_before_id: Option<&str>) -> (String, Memory) {
+        let Memory {
+            mut constraints,
+            mut references,
+            mut goals,
+            files: mut modified_files,
+            latest: mut last_assistant,
+            mut evidence,
+            mut jobs,
+        } = entries
+            .first()
+            .and_then(|e| e.get("memory"))
+            .and_then(|m| serde_json::from_value(m.clone()).ok())
+            .unwrap_or_default();
+        last_assistant = clip(&last_assistant, 1200);
+        let mut calls = HashMap::new();
         let mut raw_chunks: Vec<(usize, &'static str, String)> = Vec::new();
-        let mut last_assistant = String::new();
         let mut entry_count = 0_usize;
 
         for entry in entries {
@@ -503,8 +555,26 @@ impl State {
             if entry.get("type").and_then(Value::as_str) == Some("compaction")
                 && let Some(sum) = entry.get("summary").and_then(Value::as_str)
             {
-                prior_summary = clip(sum.trim(), PRIOR_SUMMARY_CHARS_MAX);
+                evidence.push(clip(sum.trim(), 1500));
                 continue;
+            }
+            if let (Some(id), Some(state)) =
+                (entry["job"]["id"].as_str(), entry["job"]["state"].as_str())
+            {
+                jobs.retain(|(key, _)| key != id);
+                jobs.push((clip(id, 36), clip(state, 32)));
+            }
+            for call in entry["calls"].as_array().into_iter().flatten() {
+                if call["status"] == "error" {
+                    evidence.push(format!("Child tool reported error: {}", call["name"]));
+                } else if call["status"] == "ok"
+                    && matches!(call["name"].as_str(), Some("write" | "edit"))
+                    && let Some(args) = call["args"]
+                        .as_str()
+                        .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                {
+                    modified_files.extend(changed_paths(&args));
+                }
             }
             let Some(msg) = entry.get("message") else {
                 continue;
@@ -517,6 +587,16 @@ impl State {
                     .join(" ");
                 if !text.is_empty() {
                     let clipped = clip(&text, 320);
+                    let lower = text.to_lowercase();
+                    if [
+                        "must ", "don't ", "never ", "do not ", "only ", "always ", "instead ",
+                        "without ",
+                    ]
+                    .iter()
+                    .any(|pattern| lower.contains(pattern))
+                    {
+                        constraints.push(clipped.clone());
+                    }
                     goals.push(clipped.clone());
                     raw_chunks.push((idx, "goal", clipped));
                 }
@@ -536,30 +616,16 @@ impl State {
                     }
                     let name = b.get("name").and_then(Value::as_str).unwrap_or("");
                     let args = b.get("arguments").unwrap_or(&Value::Null);
-                    if matches!(name, "edit" | "write" | "read")
-                        && let Some(p) = args.get("path").and_then(Value::as_str)
+                    if name == "read"
+                        && let Some(path) = args["path"].as_str()
+                        && path.len() <= 512
                     {
-                        if modified_set.insert(p.to_owned()) {
-                            modified_files.push(p.to_owned());
-                        }
-                        if name != "read" {
-                            raw_chunks.push((idx, "action", format!("{name} {p}")));
-                        }
-                    } else if matches!(name, "edit" | "apply_patch")
-                        && let Some(patch) = args.get("patch").and_then(Value::as_str)
+                        references.push(path.to_owned());
+                    }
+                    if matches!(name, "edit" | "write" | "apply_patch")
+                        && let Some(id) = b["id"].as_str()
                     {
-                        for line in patch.lines() {
-                            if let Some(rest) = line
-                                .strip_prefix("*** Update File:")
-                                .or_else(|| line.strip_prefix("*** Add File:"))
-                                .or_else(|| line.strip_prefix("*** Delete File:"))
-                            {
-                                let p = rest.trim().to_owned();
-                                if modified_set.insert(p.clone()) {
-                                    modified_files.push(p);
-                                }
-                            }
-                        }
+                        calls.insert(id, (name, changed_paths(args)));
                     } else if matches!(name, "bash" | "monitor")
                         && let Some(cmd) = args.get("command").and_then(Value::as_str)
                     {
@@ -593,6 +659,20 @@ impl State {
                     .get("toolName")
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
+                if let Some((name, paths)) =
+                    msg["toolCallId"].as_str().and_then(|id| calls.remove(id))
+                    && name == tool
+                    && msg["isError"] == false
+                {
+                    modified_files.extend(paths);
+                }
+                if matches!(tool, "bash" | "monitor") && !txt.is_empty() {
+                    evidence.push(format!(
+                        "{tool} {}: {}",
+                        if is_err { "error" } else { "output" },
+                        clip(txt.lines().next().unwrap_or_default(), 180)
+                    ));
+                }
                 if is_err && !txt.is_empty() {
                     let first = txt.lines().next().unwrap_or("").trim();
                     raw_chunks.push((idx, "error", format!("{tool} error: {}", clip(first, 180))));
@@ -608,6 +688,18 @@ impl State {
             }
         }
 
+        modified_files.reverse();
+        let mut unique = HashSet::new();
+        modified_files.retain(|p| p.len() <= 512 && unique.insert(p.clone()));
+        modified_files.truncate(50);
+        modified_files.reverse();
+        references.reverse();
+        references.retain(|path| unique.insert(path.clone()));
+        references.truncate(24);
+        references.reverse();
+        constraints.drain(..constraints.len().saturating_sub(12));
+        goals.drain(..goals.len().saturating_sub(10));
+        jobs.drain(..jobs.len().saturating_sub(16));
         let goal_slice = &goals[goals.len().saturating_sub(4)..];
         let goal_text = goal_slice.join(" ");
         let goal_tokens = tokenize_hashes(&goal_text);
@@ -647,17 +739,15 @@ impl State {
             .collect();
 
         scored.sort_by(|a, b| b.3.total_cmp(&a.3));
-        let budget = SUMMARY_CHARS_MAX
-            .saturating_sub(prior_summary.len() + last_assistant.len() + 1_500)
-            .max(4_000);
+        let budget = 15_000;
         let mut picked = Vec::new();
         let mut seen = HashSet::new();
         let mut used = 0_usize;
         for item in scored {
-            if !seen.insert(item.2.clone()) {
+            if item.1 == "goal" || !seen.insert(item.2.clone()) {
                 continue;
             }
-            let cost = item.2.len() + 14;
+            let cost = item.2.chars().count() + 14;
             if used + cost > budget {
                 continue;
             }
@@ -676,44 +766,62 @@ impl State {
                 frecency_score(b, self.turn).total_cmp(&frecency_score(a, self.turn))
             });
             nodes.truncate(16);
-            nodes.sort_by(|a, b| a.scope.cmp(&b.scope));
-            sections.push("### Pinned Context Tree (by frecency)".to_owned());
+            nodes.reverse();
             for node in nodes {
                 let tag = if node.done { " [done]" } else { "" };
                 let tail = &node.notes[node.notes.len().saturating_sub(3)..];
-                sections.push(format!("- `{}`{tag}: {}", node.scope, tail.join(" | ")));
-            }
-            sections.push(String::new());
-        }
-        sections.push("## Compacted Context (pi-compact)".to_owned());
-        if !prior_summary.is_empty() {
-            sections.push("### Prior Compaction Summary".to_owned());
-            sections.push(prior_summary);
-        }
-        if !goals.is_empty() {
-            sections.push("### User Goals & Requests".to_owned());
-            for g in &goals[goals.len().saturating_sub(10)..] {
-                sections.push(format!("- {g}"));
+                sections.push(format!("`{}`{tag}: {}", node.scope, tail.join(" | ")));
             }
         }
-        if !modified_files.is_empty() {
-            sections.push("### Modified Files".to_owned());
-            for f in &modified_files[modified_files.len().saturating_sub(50)..] {
-                sections.push(format!("- `{f}`"));
-            }
-        }
-        if !picked.is_empty() {
-            sections.push("### High-Signal Decisions, Errors & Actions".to_owned());
-            for (_, kind, text, _) in picked {
-                sections.push(format!("- [{kind}] {text}"));
-            }
-        }
+        let mut out = "## Compacted Context (pi-compact)".to_owned();
         if !last_assistant.is_empty() {
-            sections.push("### Latest Assistant State".to_owned());
-            sections.push(last_assistant);
+            out.push_str("\n### Latest Assistant State\n");
+            out.push_str(&last_assistant);
         }
+        section(&mut out, "User Goals & Requests", &goals, 3300);
+        let older: Vec<_> = constraints
+            .iter()
+            .filter(|c| !goals.contains(c))
+            .cloned()
+            .collect();
+        section(&mut out, "Earlier user constraints", &older, 1300);
+        section(&mut out, "Pinned Context Tree", &sections, 3200);
+        section(&mut out, "Referenced files", &references, 1250);
+        section(&mut out, "Modified Files", &modified_files, 2300);
+        let statuses: Vec<_> = jobs
+            .iter()
+            .map(|(id, state)| format!("{id}: {state}"))
+            .collect();
+        section(&mut out, "Last observed monitor states", &statuses, 1200);
+        for (_, kind, text, _) in picked {
+            evidence.push(format!("[{kind}] {text}"));
+        }
+        let mut seen = HashSet::new();
+        evidence.reverse();
+        evidence.retain(|e| seen.insert(e.clone()));
+        evidence.truncate(80);
+        evidence.reverse();
+        let remaining = SUMMARY_CHARS_MAX.saturating_sub(out.chars().count() + 40);
+        section(
+            &mut out,
+            "Decisions and tool evidence",
+            &evidence,
+            remaining,
+        );
         self.compactions += 1;
-        clip(&sections.join("\n"), SUMMARY_CHARS_MAX)
+        debug_assert!(out.chars().count() <= SUMMARY_CHARS_MAX);
+        (
+            out,
+            Memory {
+                goals,
+                constraints,
+                references,
+                files: modified_files,
+                latest: last_assistant,
+                evidence,
+                jobs,
+            },
+        )
     }
 
     fn dispatch(&mut self, request: Request) -> Value {
@@ -722,7 +830,10 @@ impl State {
             Request::Digest {
                 entries,
                 stop_before_id,
-            } => json!({ "summary": self.digest(&entries, stop_before_id.as_deref()) }),
+            } => {
+                let (summary, memory) = self.digest(&entries, stop_before_id.as_deref());
+                json!({"summary":summary,"memory":memory})
+            }
             Request::Pin { scope, note, done } => {
                 let key = scope.trim().trim_matches('/');
                 let key = if key.is_empty() { "root" } else { key }.to_owned();
@@ -754,6 +865,7 @@ impl State {
                 json!({ "kind": "pinned", "node": node, "total_nodes": self.tree.len() })
             }
             Request::RestorePin { node } => {
+                self.turn = self.turn.max(node.last_turn);
                 self.tree.insert(node.scope.clone(), node);
                 json!({ "ok": true })
             }
@@ -811,6 +923,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incremental_memory_preserves_verified_changes_and_latest_state() -> io::Result<()> {
+        let mut state = State::new()?;
+        let (first, memory)=state.digest(&[
+            json!({"message":{"role":"user","content":"keep this constraint"}}),
+            json!({"message":{"role":"assistant","content":[
+                {"type":"toolCall","name":"read","id":"a","arguments":{"path":"reference"}},
+                {"type":"toolCall","name":"edit","id":"b","arguments":{"path":"failed"}},
+                {"type":"toolCall","name":"write","id":"c","arguments":{"path":"verified"}}
+            ]}}),
+            json!({"message":{"role":"toolResult","toolName":"read","toolCallId":"a","isError":false}}),
+            json!({"message":{"role":"toolResult","toolName":"edit","toolCallId":"b","isError":true}}),
+            json!({"message":{"role":"toolResult","toolName":"write","toolCallId":"c","isError":false}}),
+        ],None);
+        assert_eq!(memory.files, ["verified"]);
+        assert!(first.contains("### Referenced files"));
+        let mut entries = vec![json!({"memory":memory})];
+        for i in 0..100 {
+            entries.push(json!({"message":{"role":"assistant","content":[{"type":"text","text":format!("verified {i} {}","λ".repeat(1500))}]}}));
+        }
+        let (summary, _) = state.digest(&entries, None);
+        assert!(summary.contains("verified 99"));
+        assert!(summary.contains("keep this constraint"));
+        assert_eq!(summary.matches("## Compacted Context").count(), 1);
+        assert!(summary.chars().count() <= SUMMARY_CHARS_MAX);
+        Ok(())
+    }
+
+    #[test]
     fn digest_stays_bounded_and_frecency_decays() -> io::Result<()> {
         let mut state = State::new()?;
         let entries: Vec<Value> = (0..60)
@@ -824,7 +964,7 @@ mod tests {
                 })
             })
             .collect();
-        let summary = state.digest(&entries, Some("e30"));
+        let (summary, _) = state.digest(&entries, Some("e30"));
         assert!(summary.len() <= SUMMARY_CHARS_MAX);
         assert!(summary.contains("Compacted Context"));
 
