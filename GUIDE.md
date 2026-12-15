@@ -1,5 +1,34 @@
 # Configuration, replay and training
 
+## Delegated tasks
+
+Use `track_task` with a stable name, objective and phase. Record separate
+assignments under different names, even when they share a repository. Phases
+are assigned, running, blocked, implemented, verified, deployed and abandoned.
+Record the branch, commit, evidence and remaining work when known. Omitted
+optional fields retain their last value. Clear obsolete text with an empty
+string. Finishing an implementation does not imply deployment.
+
+The ledger uses custom entries on the current session branch, not the summary.
+Status and follow-up questions can bring up to three matching records into the
+model request without modifying the transcript. Reports are historical, not
+live checks. For older sessions the extension can infer named launches from
+assistant prose with a backticked identifier and associate a uniquely matching
+subagent report. This can miss informal wording. Explicit records take priority.
+
+### Replay task questions
+
+Set `REPLAY_TASKS` to the path of a private JSON file mapping user entry IDs to
+task names and required, case-sensitive evidence fragments. For example:
+
+    {"entry-id":{"migration":["implemented","offline only"],"port":["blocked"]}}
+
+Run `REPLAY_TASKS=/tmp/labels.json node replay.mjs ISO_TIMESTAMP SESSION.jsonl`.
+Choose a start time after the labelled evidence was recorded. Replay asks the
+question against each subsequent ancestral compaction and again at the original
+turn. Missing, extra or mixed records fail the run. Use distinctive fragments
+and list shared fragments on each applicable task. No provider is contacted.
+
 ## State tracking and tokenization
 
 The worker correlates direct tool calls with their results, including calls

@@ -9,6 +9,49 @@ const { default: register } = await import(adapter);
 const [, , since, ...paths] = process.argv;
 const start = Date.parse(since);
 if (!Number.isFinite(start) || !paths.length) throw new Error("Usage: node replay.mjs ISO_TIMESTAMP SESSION.jsonl ...");
+// Optional private labels: query entry ID -> task name -> required evidence strings.
+// Replay the actual context hook at every preceding checkpoint, never future turns.
+if (process.env.REPLAY_TASKS) {
+	const labels = JSON.parse(readFileSync(process.env.REPLAY_TASKS, "utf8"));
+	let checked = 0;
+	for (const path of paths) {
+		const entries = readFileSync(path, "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+		const byId = new Map(entries.map(e => [e.id, e]));
+		const hooks = {};
+		register({ on(key, handler) { hooks[key] = handler; }, registerCommand() {}, registerTool() {} });
+		try {
+			for (const [id, expected] of Object.entries(labels)) {
+				const question = byId.get(id);
+				if (question?.message?.role !== "user") continue;
+				const branch = [];
+				for (let e = question; e && branch.length < entries.length; e = byId.get(e.parentId)) branch.push(e);
+				branch.reverse();
+				let checkpoints = 0;
+				for (const [i, e] of branch.entries()) {
+					if (e !== question && (e.type !== "compaction" || Date.parse(e.timestamp) < start)) continue;
+					const ctx = { sessionManager: { getBranch: () => branch.slice(0, i + 1) } };
+					const result = await hooks.context({ messages: [question.message] }, ctx);
+					const recall = result?.messages.find(m => m.customType === "pi-task-recall");
+					const tasks = recall ? JSON.parse(recall.content.split("\n")[1]) : [];
+					if (tasks.length !== Object.keys(expected).length) throw new Error("Unexpected task count at " + e.id);
+					for (const [name, required] of Object.entries(expected)) {
+						const task = tasks.find(t => t.task === name);
+						if (!task || !required.every(term => JSON.stringify(task).includes(term))) throw new Error("Missing task evidence at " + e.id);
+						for (const [other, terms] of Object.entries(expected)) {
+							if (other !== name && terms.some(term => !required.includes(term) && JSON.stringify(task).includes(term))) throw new Error("Mixed tasks at " + e.id);
+						}
+					}
+					if (e.type === "compaction") checkpoints++;
+				}
+				if (!checkpoints) throw new Error("No compaction checkpoints in range");
+				console.log({ checkpoints, tasks: Object.keys(expected).length });
+				checked++;
+			}
+		} finally { hooks.session_shutdown(); }
+	}
+	if (!checked || checked !== Object.keys(labels).length) throw new Error("Missing or duplicate task queries");
+	process.exit(0);
+}
 const split = process.env.SPLIT;
 if (split && !["train", "test", "validation"].includes(split)) throw new Error("Unknown split");
 const evaluateRecall = process.env.REPLAY_RECALL === "1";
