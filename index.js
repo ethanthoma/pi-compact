@@ -310,14 +310,14 @@ export default function register(pi) {
 			type: "object",
 			properties: {
 				scope: { type: "string", minLength: 1, maxLength: 120 },
-				note: { type: "string", minLength: 1, description: "One decision or invariant, up to 400 characters." },
+				note: { type: "string", minLength: 1, maxLength: 768, description: "One decision or invariant, up to 768 characters." },
 				done: { type: "boolean" },
 			},
 			required: ["scope", "note"],
 		}),
 		async execute(_id, params) {
 			const length = Array.from(params.note).length;
-			if (length > 400) throw new Error(`Note is ${length} characters. Split it into notes of at most 400 characters.`);
+			if (length > 768) throw new Error(`Note is ${length} characters. Split it into notes of at most 768 characters.`);
 			const res = await worker.call({ operation: "pin", ...params });
 			pi.appendEntry("pi-compact-tree", res.node);
 			return {
@@ -392,7 +392,7 @@ export default function register(pi) {
 			const details = entry.message.details;
 			const calls = toolName === "codemode" && Array.isArray(details?.calls)
 				? details.calls.filter(c => ["edit", "write"].includes(c.name) || c.status === "error").slice(-100).map(c => ({name:c.name,status:c.status,args:c.args})) : [];
-			const job = toolName === "monitor" && details?.id ? {id:details.id,state:details.state} : undefined;
+			const job = ["monitor", "monitor_control"].includes(toolName) && details?.id ? {id:details.id,state:details.state} : undefined;
 			const outcome = role === "toolResult" && ["edit", "write", "read", "apply_patch"].includes(toolName) && details
 				? { kind: details.kind, path: details.path, revision: details.revision, changed: details.changed,
 					files: Array.isArray(details.files) ? details.files.slice(0, 50).map(({ path, revision, changed }) => ({ path, revision, changed })) : undefined }

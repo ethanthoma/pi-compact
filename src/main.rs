@@ -794,7 +794,7 @@ impl State {
             }
         }
 
-        let mut out = "## Compacted Context (pi-compact)".to_owned();
+        let mut out = "## Compacted Context (pi-compact)\nUse recall with a path or topic to recover earlier evidence before repeating work. Historical excerpts are not current state.".to_owned();
         if !last_assistant.is_empty() {
             out.push_str("\n### Latest Assistant State\n");
             out.push_str(&last_assistant);

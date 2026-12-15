@@ -127,7 +127,10 @@ try {
 	if (!train) {
 		const tools = new Map();
 		const hooks = {};
-		register({ registerTool: tool => tools.set(tool.name, tool), registerCommand() {}, on(name, callback) { hooks[name] = callback; } });
+		register({ registerTool: tool => tools.set(tool.name, tool), registerCommand() {}, appendEntry() {}, on(name, callback) { hooks[name] = callback; } });
+		const pin = note => tools.get("pin_context").execute("pin", { scope: "test", note });
+		assert.equal((await pin("🚀".repeat(768))).isError, false);
+		await assert.rejects(pin("x".repeat(769)), /at most 768/);
 		const lookup = async branch => (await tools.get("recall").execute("test", { query: "build result" }, null, null,
 			{ sessionManager: { getBranch: () => branch } })).details.hits.map(h => h.id);
 		const message = (id, content, role = "user", toolName) => ({ type: "message", id, message: { role, content, toolName } });
